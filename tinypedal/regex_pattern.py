@@ -82,6 +82,7 @@ CFG_TARGET_LAPTIME = "target_laptime"
 CFG_TEXT_ALIGNMENT = "text_alignment"
 CFG_MULTIMEDIA_PLUGIN = "multimedia_plugin"
 CFG_REAR_RADAR_COLOR_MODE = "rear_radar_color_mode"
+CFG_REAR_RADAR_LAT_VEL_SOURCE = "rear_radar_lateral_velocity_source"
 CFG_STATS_CLASSIFICATION = "vehicle_classification"
 CFG_WINDOW_COLOR_THEME = "window_color_theme"
 
@@ -155,6 +156,7 @@ CFG_INTEGER = (
     "inner_gap|"
     "double_side_led_gap|"
     "layout|"
+    "lcd_resolution_width|"
     "maximum_paused_frames|"
     "maximum_queue|"
     "number_of|"
@@ -202,6 +204,7 @@ ABBR_PATTERN = "|".join(
         "drs",
         "ffb",
         "fov",
+        "lcd",
         "lmu",
         "rpm",
         "rf2",
@@ -237,6 +240,11 @@ CHOICE_COMMON = MappingProxyType({
         "Threat + Class Badge",
         "Threat Only",
         "Class Fill + Threat Border",
+    ),
+    CFG_REAR_RADAR_LAT_VEL_SOURCE: (
+        "Coriolis Corrected",
+        "Camera Finite-Diff",
+        "Raw 3D Velocity",
     ),
     CFG_STATS_CLASSIFICATION: ("Class - Brand", "Class", "Vehicle"),
     CFG_WINDOW_COLOR_THEME: ("Light", "Dark"),

@@ -1006,6 +1006,11 @@ class Vehicle(_reader.Vehicle, DataAdapter):
             (rmnan(o2.x), rmnan(o2.y), rmnan(o2.z)),
         )
 
+    def rotation_velocity(self, index: int | None = None) -> tuple[float, float, float]:
+        """Local angular velocity (pitch_x, yaw_y, roll_z) in radians/sec"""
+        rot = self.shmm.rf2TeleVeh(index).mLocalRot
+        return rmnan(rot.x), rmnan(rot.y), rmnan(rot.z)
+
     def position_xyz(self, index: int | None = None) -> tuple[float, float, float]:
         """Raw x,y,z position (meters)"""
         pos = self.shmm.rf2TeleVeh(index).mPos

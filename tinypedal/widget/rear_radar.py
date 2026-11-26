@@ -31,8 +31,9 @@ Features:
 
 from __future__ import annotations
 
+from collections import deque
 import logging
-from math import isfinite, pi, sin
+from math import ceil, isfinite, pi, sin
 from time import monotonic
 from typing import Any, Callable, Sequence, Tuple
 
@@ -51,6 +52,7 @@ from PySide2.QtGui import (
     QTransform,
 )
 from PySide2.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -59,6 +61,7 @@ from PySide2.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
+    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -79,6 +82,9 @@ from ..process.rear_radar import (
     THREAT_CAUTION,
     THREAT_CRITICAL,
     THREAT_SAFE,
+    CockpitMotionCompensator,
+    MotionCompensationConfig,
+    MotionCompensationState,
     QuadHomography,
     RearCameraParams,
     RearRadarConfig,
@@ -86,6 +92,7 @@ from ..process.rear_radar import (
     RearRadarTracker,
     TrackedTarget,
     VehicleSample,
+    apply_motion_to_quad,
     compute_monitor_aspect,
     compute_quad_homography,
     generate_demo_frame,
@@ -175,6 +182,7 @@ class CalibrationPanel(QWidget):
         on_change: Callable[[dict[str, Any], bool], None],
         on_copy_from: Callable[[str], None],
         on_reset_quad: Callable[[], None],
+        on_toggle_debug: Callable[[], None],
         on_save: Callable[[str], None],
         on_cancel: Callable[[], None],
     ) -> None:
@@ -292,6 +300,8 @@ class CalibrationPanel(QWidget):
         btn_row = QHBoxLayout()
         btn_reset = QPushButton("Reset Quad")
         btn_reset.clicked.connect(on_reset_quad)
+        btn_debug = QPushButton("Debug HUD")
+        btn_debug.clicked.connect(on_toggle_debug)
         btn_cancel = QPushButton("Cancel (Esc)")
         btn_cancel.clicked.connect(on_cancel)
         btn_save = QPushButton("Save Profile (Enter)")
@@ -299,6 +309,7 @@ class CalibrationPanel(QWidget):
         btn_save.clicked.connect(lambda: on_save(self.edit_model.text().strip()))
 
         btn_row.addWidget(btn_reset)
+        btn_row.addWidget(btn_debug)
         btn_row.addStretch(1)
         btn_row.addWidget(btn_cancel)
         btn_row.addWidget(btn_save)
@@ -340,6 +351,203 @@ class CalibrationPanel(QWidget):
         self._on_cancel()
 
 
+class RearRadarDebugWindow(QWidget):
+    """Toggleable floating real-time diagnostics window for tuning triggers & motion compensation."""
+
+    _THREAT_NAME = {THREAT_SAFE: "SAFE", THREAT_CAUTION: "CAUT", THREAT_CRITICAL: "CRIT"}
+    _ARROW_NAME = {OVERTAKE_NONE: "NONE", OVERTAKE_LEFT: "LEFT", OVERTAKE_RIGHT: "RGHT"}
+    _BLIND_NAME = {BLIND_NONE: "-", BLIND_NEARBY: "NEAR", BLIND_CRITICAL: "CRIT"}
+
+    def __init__(self, on_close: Callable[[], None]) -> None:
+        super().__init__(None)
+        self.setWindowTitle("Rear Radar — Live Diagnostics")
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        self.setWindowFlag(Qt.Tool, True)
+        self.setAttribute(Qt.WA_DeleteOnClose, False)
+        self.resize(860, 400)
+
+        self._on_close = on_close
+        self._frozen = False
+        self._last_ui_refresh = 0.0
+        self._event_log: deque[str] = deque(maxlen=40)
+        self._last_slot_state: dict[int, Tuple[int, int]] = {}
+        self._last_blind: Tuple[int, int] = (BLIND_NONE, BLIND_NONE)
+
+        self.setStyleSheet(
+            "QWidget { background-color: #14161B; color: #E2E6EE; font-family: Consolas, monospace; font-size: 11px; }"
+            "QPlainTextEdit { background-color: #0D0F13; color: #D8DEE9; border: 1px solid #2D323E; padding: 4px; }"
+            "QPushButton { background-color: #272B36; border: 1px solid #404656; padding: 3px 9px; border-radius: 3px; }"
+            "QPushButton:hover { background-color: #363C4B; }"
+            "QPushButton:checked { background-color: #8A4B16; border-color: #D4842E; }"
+        )
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        self.lbl_header = QLabel("Waiting for telemetry...")
+        self.lbl_header.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.lbl_header)
+
+        self.lbl_motion = QLabel("Motion: inactive")
+        self.lbl_motion.setStyleSheet("color: #9BC4E2;")
+        self.lbl_motion.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.lbl_motion)
+
+        self.txt_targets = QPlainTextEdit()
+        self.txt_targets.setReadOnly(True)
+        self.txt_targets.setMaximumHeight(145)
+        self.txt_targets.setLineWrapMode(QPlainTextEdit.NoWrap)
+        layout.addWidget(self.txt_targets)
+
+        lbl_log_title = QLabel("Trigger Event Log (CRIT / OVERTAKE / BLIND_SPOT transitions):")
+        lbl_log_title.setStyleSheet("color: #E0B85A; font-weight: bold;")
+        layout.addWidget(lbl_log_title)
+
+        self.txt_log = QPlainTextEdit()
+        self.txt_log.setReadOnly(True)
+        self.txt_log.setLineWrapMode(QPlainTextEdit.NoWrap)
+        layout.addWidget(self.txt_log)
+
+        btn_row = QHBoxLayout()
+        self.btn_freeze = QPushButton("Freeze View")
+        self.btn_freeze.setCheckable(True)
+        self.btn_freeze.toggled.connect(self._toggle_freeze)
+
+        btn_copy = QPushButton("Copy Log")
+        btn_copy.clicked.connect(self._copy_log)
+
+        btn_clear = QPushButton("Clear Log")
+        btn_clear.clicked.connect(self._clear_log)
+
+        btn_close = QPushButton("Hide")
+        btn_close.clicked.connect(self._on_close)
+
+        btn_row.addWidget(self.btn_freeze)
+        btn_row.addWidget(btn_copy)
+        btn_row.addWidget(btn_clear)
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_close)
+        layout.addLayout(btn_row)
+
+    def _toggle_freeze(self, checked: bool) -> None:
+        self._frozen = checked
+        self.btn_freeze.setText("Resume View" if checked else "Freeze View")
+
+    def _copy_log(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            full_text = (
+                f"{self.lbl_header.text()}\n{self.lbl_motion.text()}\n\n"
+                f"{self.txt_targets.toPlainText()}\n\n"
+                f"--- EVENT LOG ---\n{self.txt_log.toPlainText()}"
+            )
+            cb.setText(full_text)
+
+    def _clear_log(self) -> None:
+        self._event_log.clear()
+        self.txt_log.clear()
+
+    def push_frame(
+        self,
+        model_name: str,
+        lat_vel_source: str,
+        frame: RearRadarFrame,
+        motion: MotionCompensationState,
+        fps: float,
+        sim_time: float,
+    ) -> None:
+        """Record any trigger transitions immediately and refresh UI at ~15Hz."""
+        # Always detect critical / overtake / blind-spot trigger transitions (even between UI repaints)
+        log_changed = False
+        ts = f"{sim_time:7.2f}s"
+        active_ids: set[int] = set()
+        for t in frame.debug_targets:
+            active_ids.add(t.slot_id)
+            prev_threat, prev_arrow = self._last_slot_state.get(t.slot_id, (THREAT_SAFE, OVERTAKE_NONE))
+            if (t.overtake_dir != OVERTAKE_NONE and t.overtake_dir != prev_arrow) or (
+                t.threat_level == THREAT_CRITICAL and prev_threat < THREAT_CRITICAL
+            ):
+                kind = f"ARROW_{self._ARROW_NAME[t.overtake_dir]}" if t.overtake_dir != OVERTAKE_NONE else "CRITICAL"
+                ttc_s = f"{t.ttc:4.2f}s" if isfinite(t.ttc) else " inf "
+                entry = (
+                    f"[{ts}] {kind:<10} slot={t.slot_id:<2} {t.vehicle_class[:4]:<4} "
+                    f"d={t.distance:5.1f}m x={t.lateral_offset:+5.2f} vc={t.closing_speed:+5.1f} "
+                    f"ttc={ttc_s} vlat(raw={t.raw_lateral_speed:+5.2f} cor={t.corr_lateral_speed:+5.2f} "
+                    f"fd={t.fd_lateral_speed:+5.2f}) xp={t.predicted_lateral:+5.2f} "
+                    f"wy={frame.player_yaw_rate:+.3f} | {t.threat_reason} / {t.overtake_reason}"
+                )
+                self._event_log.appendleft(entry)
+                log_changed = True
+            self._last_slot_state[t.slot_id] = (t.threat_level, t.overtake_dir)
+
+        for old_id in tuple(self._last_slot_state):
+            if old_id not in active_ids:
+                del self._last_slot_state[old_id]
+
+        bs = frame.blind_spot
+        cur_blind = (bs.left_level, bs.right_level)
+        if cur_blind != self._last_blind:
+            if cur_blind[0] > self._last_blind[0]:
+                self._event_log.appendleft(
+                    f"[{ts}] BLIND_LEFT ({self._BLIND_NAME[cur_blind[0]]}) d_lat={bs.left_distance:.2f}m {bs.left_class}"
+                )
+                log_changed = True
+            if cur_blind[1] > self._last_blind[1]:
+                self._event_log.appendleft(
+                    f"[{ts}] BLIND_RGHT ({self._BLIND_NAME[cur_blind[1]]}) d_lat={bs.right_distance:.2f}m {bs.right_class}"
+                )
+                log_changed = True
+            self._last_blind = cur_blind
+
+        if self._frozen or not self.isVisible():
+            return
+
+        now = monotonic()
+        if not log_changed and (now - self._last_ui_refresh) < 0.065:
+            return
+        self._last_ui_refresh = now
+
+        self.lbl_header.setText(
+            f"Car: {model_name or '<none>'}  |  LatVel: {lat_vel_source}  |  "
+            f"YawRate: {frame.player_yaw_rate:+.3f} rad/s  |  "
+            f"Blind L/R: {self._BLIND_NAME[bs.left_level]}/{self._BLIND_NAME[bs.right_level]}  |  "
+            f"Rate: {fps:4.1f} Hz"
+        )
+        self.lbl_motion.setText(
+            f"Motion: dx={motion.dx_px:+5.1f}px  dy={motion.dy_px:+5.1f}px  "
+            f"roll={motion.roll_deg:+5.2f}°  zoom={motion.zoom_scale:.3f}  |  "
+            f"Δpitch={motion.dpitch_deg:+5.2f}°  Δroll={motion.droll_deg:+5.2f}°  |  "
+            f"G(lat={motion.lat_g:+.2f} lgt={motion.lgt_g:+.2f} vrt={motion.vert_g:+.2f})"
+        )
+
+        lines = [
+            "Rk Sl Cls   Dist   Xlat  Vcls   TTC  VlRaw VlCor  VlFD  Xprd  State (Reason)           Arrow (Reason)",
+            "-" * 105,
+        ]
+        if not frame.debug_targets:
+            lines.append("  <no vehicles in rear camera FOV>")
+        else:
+            for t in frame.debug_targets:
+                ttc_s = f"{t.ttc:5.2f}" if isfinite(t.ttc) else "  inf"
+                cls_s = (t.vehicle_class[:4] + ("*" if t.is_faster_class else " ")).ljust(5)
+                st_s = f"{self._THREAT_NAME[t.threat_level]}({t.threat_reason})"
+                ar_s = f"{self._ARROW_NAME[t.overtake_dir]}({t.overtake_reason})"
+                lines.append(
+                    f"#{t.rank:<1} {t.slot_id:<2} {cls_s} {t.distance:5.1f}m {t.lateral_offset:+5.2f} "
+                    f"{t.closing_speed:+5.1f} {ttc_s} {t.raw_lateral_speed:+5.2f} {t.corr_lateral_speed:+5.2f} "
+                    f"{t.fd_lateral_speed:+5.2f} {t.predicted_lateral:+5.2f}  {st_s:<24} {ar_s}"
+                )
+        self.txt_targets.setPlainText("\n".join(lines))
+
+        if log_changed:
+            self.txt_log.setPlainText("\n".join(self._event_log))
+
+    def closeEvent(self, event) -> None:
+        event.ignore()
+        self._on_close()
+
+
 class Realtime(Overlay):
     """Bosch CAS-M style rear-view monitor overlay widget."""
 
@@ -349,8 +557,11 @@ class Realtime(Overlay):
         # Load tunable thresholds & colors from wcfg
         self._radar_cfg = RearRadarConfig.from_wcfg(self.wcfg)
         self._tracker = RearRadarTracker(self._radar_cfg)
+        self._motion_cfg = MotionCompensationConfig.from_wcfg(self.wcfg)
+        self._motion_comp = CockpitMotionCompensator(self._motion_cfg)
+        self._motion_state = MotionCompensationState()
 
-        # Visual style config
+        # Visual style & LCD screen simulation config
         self._color_mode = str(self.wcfg["rear_radar_color_mode"])
         self._color_safe = QColor(self.wcfg["safe_color"])
         self._color_caution = QColor(self.wcfg["caution_color"])
@@ -363,6 +574,13 @@ class Realtime(Overlay):
         self._color_blind_critical = QColor(self.wcfg["blind_spot_critical_color"])
         self._color_cal_grid = QColor(self.wcfg["calibration_grid_color"])
         self._color_cal_bg = QColor(self.wcfg["calibration_background_color"])
+
+        self._lcd_enabled = bool(self.wcfg["enable_lcd_effect"])
+        self._lcd_width = max(int(self.wcfg["lcd_resolution_width"]), 120)
+        self._lcd_aa = bool(self.wcfg["enable_lcd_antialiasing"])
+        self._lcd_scanline_opacity = min(max(float(self.wcfg["lcd_scanline_opacity"]), 0.0), 0.6)
+        self._lcd_brightness = min(max(float(self.wcfg["lcd_brightness"]), 0.25), 1.0)
+        self._lcd_tint_color = QColor(self.wcfg["lcd_tint_color"])
 
         self._outline_width = max(float(self.wcfg["marker_outline_width"]), 0.5)
         self._marker_scale = max(float(self.wcfg["marker_scale"]), 0.25)
@@ -389,20 +607,32 @@ class Realtime(Overlay):
             mirror_horizontal=self._radar_cfg.mirror_horizontal
         )
         self._screen_geom: QRect = QRect(0, 0, 1920, 1080)
+        self._win_origin: Tuple[float, float] = (0.0, 0.0)
+        self._screen_center_local: Tuple[float, float] = (960.0, 540.0)
+        self._base_local_quad: list[Tuple[float, float]] = []
         self._local_quad: list[Tuple[float, float]] = []
         self._homography: QuadHomography | None = None
         self._monitor_aspect: float = 16.0 / 9.0
         self._clip_path: QPainterPath = QPainterPath()
+        self._corner_radius: float = 0.0
 
-        # Cached 2x supersampled static scale pixmap
-        self._scale_pixmap: QPixmap | None = None
-        self._scale_cache_key: Tuple | None = None
+        # Cached flat static scale sheet + LCD scanline sheet + reusable LCD offscreen buffer
+        self._flat_scale_pixmap: QPixmap | None = None
+        self._flat_scale_key: Tuple | None = None
+        self._lcd_scanline_pixmap: QPixmap | None = None
+        self._lcd_buffer: QPixmap | None = None
+        self._lcd_size: Tuple[int, int] = (320, 180)
 
-        # Runtime frame state
+        # Runtime frame & timing state
         self._frame: RearRadarFrame = RearRadarFrame()
         self._visible_for_car: bool = False
         self._demo_start_time: float = monotonic()
+        self._last_tick_time: float = monotonic()
+        self._ema_fps: float = 60.0
         self._last_resets: int = -1
+
+        # Toggleable real-time diagnostics window
+        self._debug_win: RearRadarDebugWindow | None = None
 
         # Calibration mode state
         self._calibrating: bool = False
@@ -427,15 +657,18 @@ class Realtime(Overlay):
     # ------------------------------------------------------------------
 
     def start(self):
-        """Start widget and connect calibration signal."""
+        """Start widget and connect calibration & debug signals."""
         super().start()
         overlay_signal.rear_radar_calibrate.connect(self._on_calibrate_signal)
+        overlay_signal.rear_radar_debug.connect(self._on_debug_signal)
         self._refresh_car_profile(force=True)
+        if self.wcfg["show_debug_window"]:
+            self._set_debug_window_visible(True)
         if self.wcfg["enable_demo_preview"] and self._active_profile is not None:
             self._cal_timer.start(self._update_interval, self)
 
     def stop(self):
-        """Cleanly exit calibration mode, stop timers, disconnect signals, and close."""
+        """Cleanly exit calibration mode, close debug window, stop timers & disconnect signals."""
         self._cal_timer.stop()
         if self._calibrating:
             self._exit_calibration(save=False)
@@ -443,11 +676,41 @@ class Realtime(Overlay):
             self._cal_panel.hide()
             self._cal_panel.deleteLater()
             self._cal_panel = None
+        if self._debug_win is not None:
+            self._debug_win.hide()
+            self._debug_win.deleteLater()
+            self._debug_win = None
         try:
             overlay_signal.rear_radar_calibrate.disconnect(self._on_calibrate_signal)
         except (RuntimeError, TypeError):
             pass
+        try:
+            overlay_signal.rear_radar_debug.disconnect(self._on_debug_signal)
+        except (RuntimeError, TypeError):
+            pass
         super().stop()
+
+    @Slot(bool)  # type: ignore[operator]
+    def _on_debug_signal(self, _toggle: bool = True) -> None:
+        """Toggle real-time floating diagnostics window."""
+        currently_open = self._debug_win is not None and self._debug_win.isVisible()
+        self._set_debug_window_visible(not currently_open)
+
+    def _set_debug_window_visible(self, visible: bool) -> None:
+        """Show or hide the separate floating diagnostics window."""
+        if visible:
+            if self._debug_win is None:
+                self._debug_win = RearRadarDebugWindow(
+                    on_close=lambda: self._set_debug_window_visible(False)
+                )
+            self._debug_win.show()
+            self._debug_win.raise_()
+        elif self._debug_win is not None:
+            self._debug_win.hide()
+
+        if self.wcfg["show_debug_window"] != visible:
+            self.wcfg["show_debug_window"] = visible
+            self.cfg.save()
 
     def setVisible(self, visible: bool):
         """Prevent TinyPedal auto-hide from hiding the widget while actively calibrating."""
@@ -461,10 +724,13 @@ class Realtime(Overlay):
         super().setVisible(self._visible_for_car)
 
     def post_update(self):
-        """Clear targets when leaving track."""
+        """Clear targets and reset motion filter when leaving track."""
         self._frame = RearRadarFrame()
         self._tracker.reset()
+        self._motion_comp.reset()
+        self._motion_state = MotionCompensationState()
         if not self._calibrating:
+            self._apply_live_motion_transform()
             self.update()
 
     # ------------------------------------------------------------------
@@ -472,13 +738,20 @@ class Realtime(Overlay):
     # ------------------------------------------------------------------
 
     def timerEvent(self, event):
-        """Update car profile, 3D rear targets, and repaint."""
+        """Update car profile, cockpit motion compensation, 3D rear targets, debug HUD, and repaint."""
+        now = monotonic()
+        dt_tick = now - self._last_tick_time
+        self._last_tick_time = now
+        if 0.002 < dt_tick < 0.5:
+            self._ema_fps += 0.12 * ((1.0 / dt_tick) - self._ema_fps)
+
         if event.timerId() == self._cal_timer.timerId():
             if self._calibrating:
                 self._update_calibration_frame()
                 self.update()
             elif self.wcfg["enable_demo_preview"] and self._visible_for_car:
-                self._frame = generate_demo_frame(monotonic() - self._demo_start_time, self._radar_cfg)
+                self._frame = generate_demo_frame(now - self._demo_start_time, self._radar_cfg)
+                self._push_debug_frame(now - self._demo_start_time)
                 self.update()
             return
 
@@ -497,67 +770,108 @@ class Realtime(Overlay):
         if self._last_resets != resets:
             self._last_resets = resets
             self._tracker.reset()
+            self._motion_comp.reset()
+            self._motion_state = MotionCompensationState()
 
         if self.wcfg["enable_demo_preview"]:
-            self._frame = generate_demo_frame(monotonic() - self._demo_start_time, self._radar_cfg)
+            self._frame = generate_demo_frame(now - self._demo_start_time, self._radar_cfg)
+            self._push_debug_frame(now - self._demo_start_time)
             self.update()
             return
 
         # Hide cleanly while parked in garage stall (unless demo preview or calibration active)
         if api.read.vehicle.in_garage():
+            self._motion_comp.reset()
+            self._motion_state = MotionCompensationState()
+            self._apply_live_motion_transform()
             if self._frame.targets or self._frame.blind_spot.left_level or self._frame.blind_spot.right_level:
                 self._frame = RearRadarFrame()
                 self.update()
             return
 
-        self._frame = self._sample_and_track()
+        self._frame, sim_time = self._sample_and_track(now)
+        self._apply_live_motion_transform()
+        self._push_debug_frame(sim_time)
         self.update()
+
+    def _push_debug_frame(self, sim_time: float) -> None:
+        if self._debug_win is not None:
+            self._debug_win.push_frame(
+                model_name=self._current_model,
+                lat_vel_source=self._radar_cfg.lateral_velocity_source,
+                frame=self._frame,
+                motion=self._motion_state,
+                fps=self._ema_fps,
+                sim_time=sim_time,
+            )
 
     def _update_calibration_frame(self) -> None:
         """Compute live or demo targets during calibration mode."""
+        now = monotonic()
         if self._cal_demo_override:
-            self._frame = generate_demo_frame(monotonic() - self._demo_start_time, self._radar_cfg)
+            self._frame = generate_demo_frame(now - self._demo_start_time, self._radar_cfg)
+            self._push_debug_frame(now - self._demo_start_time)
         elif realtime_state.active:
-            self._frame = self._sample_and_track()
+            self._frame, sim_time = self._sample_and_track(now, update_motion=False)
+            self._push_debug_frame(sim_time)
         else:
             self._frame = RearRadarFrame()
 
-    def _sample_and_track(self) -> RearRadarFrame:
-        """Read 3D vehicle telemetry directly from TinyPedal API and run tracker."""
+    def _sample_and_track(self, now: float, update_motion: bool = True) -> Tuple[RearRadarFrame, float]:
+        """Read 3D vehicle telemetry directly from TinyPedal API and run tracker + motion compensator."""
         veh_read = api.read.vehicle
         tim_read = api.read.timing
         lap_read = api.read.lap
         veh_total = veh_read.total_vehicles()
         if veh_total <= 0:
-            return RearRadarFrame()
+            return RearRadarFrame(), 0.0
 
         plr_idx = veh_read.player_index()
         if plr_idx < 0 or plr_idx >= veh_total:
-            return RearRadarFrame()
+            return RearRadarFrame(), 0.0
 
         is_acc = api.name == API.NAME_ACC
         track_length = lap_read.track_length()
 
+        plr_ori = veh_read.orientation_matrix()
         plr_vel = (
             veh_read.velocity_lateral(),
             veh_read.velocity_vertical(),
             veh_read.velocity_longitudinal(),
         )
+        plr_rot = veh_read.rotation_velocity()
+        plr_accel = (
+            veh_read.acceleration_lateral(),
+            veh_read.acceleration_vertical(),
+            veh_read.acceleration_longitudinal(),
+        )
+        plr_elapsed = tim_read.elapsed()
+
+        if update_motion:
+            self._motion_state = self._motion_comp.update(
+                ori_matrix=plr_ori,
+                local_accel=plr_accel,
+                screen_height=float(self._screen_geom.height()),
+                now_time=now,
+            )
+
         player = VehicleSample(
             slot_id=veh_read.slot_id(),
             driver_name=veh_read.driver_name(),
             vehicle_class=veh_read.class_name(),
             is_player=True,
             in_pit=veh_read.in_paddock(),
-            elapsed_time=tim_read.elapsed(),
+            elapsed_time=plr_elapsed,
             pos_xyz=veh_read.position_xyz(),
-            ori_matrix=veh_read.orientation_matrix(),
+            ori_matrix=plr_ori,
             local_vel=plr_vel,
             speed=veh_read.speed(),
             lap_distance=lap_read.distance(),
             estimated_laptime=tim_read.estimated_laptime(),
             is_yellow=False,
             has_local_vel=not is_acc,
+            local_rot=plr_rot,
+            local_accel=plr_accel,
         )
 
         opponents: list[VehicleSample] = []
@@ -612,14 +926,15 @@ class Realtime(Overlay):
                 )
             )
 
-        return self._tracker.update(
+        frame = self._tracker.update(
             player=player,
             opponents=opponents,
             camera=self._active_camera,
             monitor_aspect=self._monitor_aspect,
             track_length=track_length,
-            now_time=monotonic(),
+            now_time=now,
         )
+        return frame, plr_elapsed
 
     # ------------------------------------------------------------------
     # Per-car profile & geometry management
@@ -677,16 +992,22 @@ class Realtime(Overlay):
         screen_quad = _normalized_to_screen_quad(profile.get("quad", DEFAULT_QUAD), self._screen_geom)
         self._apply_screen_quad(profile, screen_quad, full_screen)
 
+    def _window_margin_px(self) -> int:
+        """Margin around quad bounding box so motion-compensated shifts/rolls never clip."""
+        motion_pad = int(ceil(self._motion_cfg.max_shift_px)) + 16 if self._motion_cfg.enabled else 0
+        return QUAD_PADDING_PX + motion_pad
+
     def _apply_screen_quad(
         self,
         profile: dict[str, Any],
         screen_quad: Sequence[Tuple[float, float]],
         full_screen: bool,
     ) -> None:
-        """Compute widget geometry, local quad, homography, clip path, and aspect ratio."""
+        """Compute widget geometry, base local quad, homography, clip path, and cached flat sheets."""
         self._active_camera = RearCameraParams.from_profile(
             profile, mirror_horizontal=self._radar_cfg.mirror_horizontal
         )
+        self._corner_radius = float(profile.get("corner_radius", 0.0))
 
         if full_screen:
             if self._combined_mode and self.parent() is not None:
@@ -703,18 +1024,18 @@ class Realtime(Overlay):
                 self.move(win_x, win_y)
                 self.resize(win_w, win_h)
         else:
+            pad = self._window_margin_px()
             xs = [p[0] for p in screen_quad]
             ys = [p[1] for p in screen_quad]
-            min_x = int(min(xs)) - QUAD_PADDING_PX
-            min_y = int(min(ys)) - QUAD_PADDING_PX
-            max_x = int(max(xs)) + QUAD_PADDING_PX + 1
-            max_y = int(max(ys)) + QUAD_PADDING_PX + 1
+            min_x = int(min(xs)) - pad
+            min_y = int(min(ys)) - pad
+            max_x = int(max(xs)) + pad + 1
+            max_y = int(max(ys)) + pad + 1
             win_w = max(max_x - min_x, 32)
             win_h = max(max_y - min_y, 32)
             win_x, win_y = min_x, min_y
 
             if self._combined_mode and self.parent() is not None:
-                # Combined mode coordinates are relative to the combined overlay origin
                 origin = self._screen_geom.topLeft()
                 self.move(win_x - origin.x(), win_y - origin.y())
                 self.resize(win_w, win_h)
@@ -722,13 +1043,33 @@ class Realtime(Overlay):
                 self.move(win_x, win_y)
                 self.resize(win_w, win_h)
 
-        self._local_quad = [(px - win_x, py - win_y) for px, py in screen_quad]
-        self._monitor_aspect = compute_monitor_aspect(self._local_quad)
-        self._homography = compute_quad_homography(self._local_quad)
-        self._clip_path = self._build_clip_path(
-            self._local_quad, float(profile.get("corner_radius", 0.0))
+        self._win_origin = (float(win_x), float(win_y))
+        self._screen_center_local = (
+            self._screen_geom.x() + self._screen_geom.width() * 0.5 - win_x,
+            self._screen_geom.y() + self._screen_geom.height() * 0.5 - win_y,
         )
-        self._rebuild_static_scales_if_needed(win_w, win_h)
+        self._base_local_quad = [(px - win_x, py - win_y) for px, py in screen_quad]
+        self._local_quad = list(self._base_local_quad)
+        self._monitor_aspect = compute_monitor_aspect(self._base_local_quad)
+        self._homography = compute_quad_homography(self._local_quad)
+        self._clip_path = self._build_clip_path(self._local_quad, self._corner_radius)
+        self._rebuild_flat_caches_if_needed()
+
+    def _apply_live_motion_transform(self) -> None:
+        """Apply instantaneous Stabilise Horizon & G-force motion to local quad (no window moves)."""
+        if not self._base_local_quad or self._calibrating:
+            return
+        moved_quad = apply_motion_to_quad(
+            self._base_local_quad,
+            self._motion_state,
+            self._screen_center_local,
+        )
+        H = compute_quad_homography(moved_quad)
+        if H is None:
+            return
+        self._local_quad = moved_quad
+        self._homography = H
+        self._clip_path = self._build_clip_path(self._local_quad, self._corner_radius)
 
     @staticmethod
     def _build_clip_path(local_quad: Sequence[Tuple[float, float]], corner_radius: float) -> QPainterPath:
@@ -759,25 +1100,48 @@ class Realtime(Overlay):
         path.closeSubpath()
         return path
 
-    def _rebuild_static_scales_if_needed(self, width: int = 0, height: int = 0) -> None:
-        """Pre-render 2x supersampled distance & TTC scales once per quad/config change."""
-        if (
-            self._homography is None
-            or (not self.wcfg["show_distance_scale"] and not self.wcfg["show_ttc_scale"])
-        ):
-            self._scale_pixmap = None
-            self._scale_cache_key = None
-            return
+    def _rebuild_flat_caches_if_needed(self) -> None:
+        """Pre-render flat static distance/TTC scale sheet and LCD scanline overlay once per aspect/config."""
+        sheet_w = self._lcd_width if self._lcd_enabled else 1024
+        sheet_h = max(int(round(sheet_w / max(self._monitor_aspect, 0.5))), 72)
+        self._lcd_size = (sheet_w, sheet_h)
 
-        w = width if width > 2 else self.width()
-        h = height if height > 2 else self.height()
-        if w <= 2 or h <= 2:
+        # Reusable offscreen buffer for low-res in-car LCD rasterization
+        if self._lcd_enabled:
+            if self._lcd_buffer is None or self._lcd_buffer.width() != sheet_w or self._lcd_buffer.height() != sheet_h:
+                self._lcd_buffer = QPixmap(sheet_w, sheet_h)
+        else:
+            self._lcd_buffer = None
+
+        # Subtle horizontal LCD scanline sheet (cached once per LCD size)
+        if self._lcd_enabled and self._lcd_scanline_opacity > 0.005:
+            if (
+                self._lcd_scanline_pixmap is None
+                or self._lcd_scanline_pixmap.width() != sheet_w
+                or self._lcd_scanline_pixmap.height() != sheet_h
+            ):
+                scan = QPixmap(sheet_w, sheet_h)
+                scan.fill(Qt.transparent)
+                scp = QPainter(scan)
+                line_col = QColor(0, 0, 0, int(round(255 * self._lcd_scanline_opacity)))
+                scp.setPen(QPen(line_col, 1))
+                for y in range(0, sheet_h, 2):
+                    scp.drawLine(0, y, sheet_w, y)
+                scp.end()
+                self._lcd_scanline_pixmap = scan
+        else:
+            self._lcd_scanline_pixmap = None
+
+        if not self.wcfg["show_distance_scale"] and not self.wcfg["show_ttc_scale"]:
+            self._flat_scale_pixmap = None
+            self._flat_scale_key = None
             return
 
         key = (
-            w,
-            h,
-            tuple((round(x, 1), round(y, 1)) for x, y in self._local_quad),
+            sheet_w,
+            sheet_h,
+            self._lcd_enabled,
+            self._lcd_aa,
             bool(self.wcfg["show_distance_scale"]),
             float(self.wcfg["distance_scale_maximum"]),
             float(self.wcfg["distance_scale_step"]),
@@ -785,22 +1149,20 @@ class Realtime(Overlay):
             float(self.wcfg["ttc_scale_maximum"]),
             float(self.wcfg["ttc_scale_step"]),
         )
-        if key == self._scale_cache_key and self._scale_pixmap is not None:
+        if key == self._flat_scale_key and self._flat_scale_pixmap is not None:
             return
-        self._scale_cache_key = key
+        self._flat_scale_key = key
 
-        # Render flat high-res (2x) scale sheet in normalized monitor space, then warp ONCE
-        sheet_w = 1024
-        sheet_h = max(int(round(sheet_w / max(self._monitor_aspect, 0.5))), 256)
         sheet = QPixmap(sheet_w, sheet_h)
         sheet.fill(Qt.transparent)
 
         sp = QPainter(sheet)
-        sp.setRenderHint(QPainter.Antialiasing, True)
-        sp.setRenderHint(QPainter.TextAntialiasing, True)
+        aa = self._lcd_aa if self._lcd_enabled else True
+        sp.setRenderHint(QPainter.Antialiasing, aa)
+        sp.setRenderHint(QPainter.TextAntialiasing, aa)
 
         scale_font = QFont(self._font_scale)
-        scale_font.setPixelSize(max(int(sheet_h * 0.058), 18))
+        scale_font.setPixelSize(max(int(round(sheet_h * 0.062)), 9))
         sp.setFont(scale_font)
         fm = QFontMetrics(scale_font)
 
@@ -808,23 +1170,32 @@ class Realtime(Overlay):
         bot_y = sheet_h * 0.90
         span_y = bot_y - top_y
 
-        outline_pen = QPen(self._color_scale_outline, max(sheet_h * 0.008, 2.5), Qt.SolidLine, Qt.RoundCap)
-        fg_pen = QPen(self._color_scale, max(sheet_h * 0.004, 1.5), Qt.SolidLine, Qt.RoundCap)
+        outline_w = max(sheet_h * 0.010, 1.5)
+        fg_w = max(sheet_h * 0.005, 1.0)
+        outline_pen = QPen(self._color_scale_outline, outline_w, Qt.SolidLine, Qt.FlatCap)
+        fg_pen = QPen(self._color_scale, fg_w, Qt.SolidLine, Qt.FlatCap)
 
         def draw_outlined_text(x: float, y: float, text: str, align_right: bool = False) -> None:
             tw = fm.horizontalAdvance(text)
             tx = (x - tw) if align_right else x
             ty = y + fm.ascent() * 0.36
-            txt_path = QPainterPath()
-            txt_path.addText(tx, ty, scale_font, text)
-            sp.setPen(QPen(self._color_scale_outline, max(sheet_h * 0.009, 2.8), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-            sp.setBrush(Qt.NoBrush)
-            sp.drawPath(txt_path)
-            sp.setPen(Qt.NoPen)
-            sp.setBrush(self._color_scale)
-            sp.drawPath(txt_path)
+            if self._lcd_enabled:
+                # Crisp simple drop-shadow text reads much cleaner at 320px LCD resolution
+                sp.setPen(self._color_scale_outline)
+                sp.drawText(QPointF(tx + 1.0, ty + 1.0), text)
+                sp.setPen(self._color_scale)
+                sp.drawText(QPointF(tx, ty), text)
+            else:
+                txt_path = QPainterPath()
+                txt_path.addText(tx, ty, scale_font, text)
+                sp.setPen(QPen(self._color_scale_outline, max(sheet_h * 0.009, 2.5), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                sp.setBrush(Qt.NoBrush)
+                sp.drawPath(txt_path)
+                sp.setPen(Qt.NoPen)
+                sp.setBrush(self._color_scale)
+                sp.drawPath(txt_path)
 
-        # Left scale: Distance (Meters: 0 at bottom -> max at top, matching real Bosch CAS-M)
+        # Left scale: Distance (Meters: 0 at bottom -> max at top)
         if self.wcfg["show_distance_scale"]:
             max_d = max(float(self.wcfg["distance_scale_maximum"]), 10.0)
             step_d = max(float(self.wcfg["distance_scale_step"]), 5.0)
@@ -841,9 +1212,8 @@ class Realtime(Overlay):
                 sp.drawLine(QPointF(tick_x0, y), QPointF(tick_x1, y))
                 draw_outlined_text(label_x, y, f"{int(round(val))}", align_right=False)
                 val += step_d
-            # Unit caption at bottom-left
             unit_font = QFont(scale_font)
-            unit_font.setPixelSize(max(int(sheet_h * 0.044), 14))
+            unit_font.setPixelSize(max(int(round(sheet_h * 0.048)), 8))
             sp.setFont(unit_font)
             draw_outlined_text(tick_x0, sheet_h * 0.965, "m", align_right=False)
             sp.setFont(scale_font)
@@ -867,27 +1237,12 @@ class Realtime(Overlay):
                 draw_outlined_text(label_x, y, label, align_right=True)
                 val += step_t
             unit_font = QFont(scale_font)
-            unit_font.setPixelSize(max(int(sheet_h * 0.044), 14))
+            unit_font.setPixelSize(max(int(round(sheet_h * 0.048)), 8))
             sp.setFont(unit_font)
             draw_outlined_text(tick_x1, sheet_h * 0.965, "TTC[s]", align_right=True)
 
         sp.end()
-
-        # Project the 2x flat sheet once into the widget's perspective quad
-        warped = QPixmap(w, h)
-        warped.fill(Qt.transparent)
-        wp = QPainter(warped)
-        wp.setRenderHint(QPainter.Antialiasing, True)
-        wp.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        wp.setClipPath(self._clip_path)
-        transform = QTransform.fromScale(1.0 / sheet_w, 1.0 / sheet_h) * QTransform(
-            *self._homography.to_qt_matrix_args()
-        )
-        wp.setTransform(transform)
-        wp.drawPixmap(0, 0, sheet)
-        wp.end()
-
-        self._scale_pixmap = warped
+        self._flat_scale_pixmap = sheet
 
     # ------------------------------------------------------------------
     # Interactive Calibration Mode
@@ -970,6 +1325,7 @@ class Realtime(Overlay):
             on_change=self._on_panel_change,
             on_copy_from=self._on_panel_copy_from,
             on_reset_quad=self._on_panel_reset_quad,
+            on_toggle_debug=lambda: self._on_debug_signal(True),
             on_save=self._on_panel_save,
             on_cancel=lambda: self._exit_calibration(save=False),
         )
@@ -1151,11 +1507,12 @@ class Realtime(Overlay):
         prev_x, prev_y = self.wcfg["position_x"], self.wcfg["position_y"]
         super().mouseReleaseEvent(event)
         if self._active_profile is not None and not self.cfg.overlay["fixed_position"]:
+            pad = self._window_margin_px()
             screen_quad = _normalized_to_screen_quad(self._active_profile["quad"], self._screen_geom)
             xs = [p[0] for p in screen_quad]
             ys = [p[1] for p in screen_quad]
-            old_bbox_x = int(min(xs)) - QUAD_PADDING_PX
-            old_bbox_y = int(min(ys)) - QUAD_PADDING_PX
+            old_bbox_x = int(min(xs)) - pad
+            old_bbox_y = int(min(ys)) - pad
             new_bbox_x = self.x() + (self._screen_geom.x() if self._combined_mode else 0)
             new_bbox_y = self.y() + (self._screen_geom.y() if self._combined_mode else 0)
             dx = new_bbox_x - old_bbox_x
@@ -1223,6 +1580,7 @@ class Realtime(Overlay):
         title_act.setFont(font)
         menu.addSeparator()
         menu.addAction("Calibrate Rear Monitor")
+        menu.addAction("Toggle Debug Window")
         menu.addAction("Config")
         menu.addSeparator()
         menu.addAction("Reload")
@@ -1234,6 +1592,8 @@ class Realtime(Overlay):
         action = selected.text()
         if action == "Calibrate Rear Monitor":
             self.enter_calibration()
+        elif action == "Toggle Debug Window":
+            self._on_debug_signal(True)
         elif action == "Config":
             config_widget(self.widget_name)
         elif action == "Reload":
@@ -1242,7 +1602,7 @@ class Realtime(Overlay):
             disable_widget(self.widget_name)
 
     # ------------------------------------------------------------------
-    # Painting (Hybrid Homography Vector Renderer)
+    # Painting (In-Car LCD Rasterizer OR Native Homography Vector Renderer)
     # ------------------------------------------------------------------
 
     def paintEvent(self, event):
@@ -1268,32 +1628,10 @@ class Realtime(Overlay):
         if self._calibrating:
             self._draw_calibration_grid(painter)
 
-        # Cached 2x supersampled static distance & TTC scales
-        if self._scale_pixmap is not None:
-            painter.drawPixmap(0, 0, self._scale_pixmap)
-
-        frame = self._frame
-
-        # Dynamic distance & TTC scale pips
-        if self.wcfg["show_scale_pips"] and frame.targets:
-            self._draw_scale_pips(painter, frame.targets)
-
-        # Blind-spot side-by-side edge warnings (left & right)
-        if self.wcfg["show_blind_spot_indicator"]:
-            self._draw_blind_spot(painter, frame, flash_on)
-
-        # Tracked targets (already sorted back-to-front: #1 highest threat drawn last on top)
-        for target in frame.targets:
-            self._draw_target_marker(painter, target, flash_on)
-
-        # Bold horizontal red directional overtake arrow for committed #1 threat
-        if self.wcfg["show_overtake_arrow"] and frame.primary_overtake_dir != OVERTAKE_NONE:
-            self._draw_overtake_arrow(
-                painter,
-                frame.primary_overtake_dir,
-                frame.primary_overtake_class,
-                flash_on,
-            )
+        if self._lcd_enabled and self._lcd_buffer is not None:
+            self._paint_lcd_mode(painter, flash_on)
+        else:
+            self._paint_vector_mode(painter, flash_on)
 
         painter.restore()
 
@@ -1301,26 +1639,123 @@ class Realtime(Overlay):
         if self._calibrating:
             self._draw_calibration_handles(painter)
 
+    def _paint_lcd_mode(self, painter: QPainter, flash_on: bool) -> None:
+        """Render flat scene onto low-res in-car LCD buffer, add subtle scanlines/tint, warp onto quad."""
+        buf = self._lcd_buffer
+        buf_w, buf_h = buf.width(), buf.height()
+        buf.fill(Qt.transparent)
+
+        lp = QPainter(buf)
+        lp.setRenderHint(QPainter.Antialiasing, self._lcd_aa)
+        lp.setRenderHint(QPainter.TextAntialiasing, self._lcd_aa)
+
+        # Subtle cool LCD screen tint (only when not calibrating so cal grid stays clear)
+        if not self._calibrating and self._lcd_tint_color.alpha() > 0:
+            lp.fillRect(0, 0, buf_w, buf_h, self._lcd_tint_color)
+
+        # Blit cached flat static scales
+        if self._flat_scale_pixmap is not None:
+            lp.drawPixmap(0, 0, self._flat_scale_pixmap)
+
+        # Draw all dynamic Bosch CAS-M elements at native low-res LCD pixel grid
+        map_pt = lambda u, v: QPointF(u * buf_w, v * buf_h)
+        stroke_scale = max(buf_w / 460.0, 0.55)
+        self._draw_dynamic_scene(lp, map_pt, flash_on, stroke_scale=stroke_scale, lcd_buf_h=buf_h)
+
+        # Subtle horizontal LCD scanline texture over drawn elements
+        if self._lcd_scanline_pixmap is not None:
+            lp.drawPixmap(0, 0, self._lcd_scanline_pixmap)
+        lp.end()
+
+        # Project low-res LCD frame onto live motion-compensated 4-corner perspective quad
+        painter.save()
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        painter.setOpacity(self._lcd_brightness)
+        transform = QTransform.fromScale(1.0 / buf_w, 1.0 / buf_h) * QTransform(
+            *self._homography.to_qt_matrix_args()
+        )
+        painter.setTransform(transform, combine=True)
+        painter.drawPixmap(0, 0, buf)
+        painter.restore()
+
+    def _paint_vector_mode(self, painter: QPainter, flash_on: bool) -> None:
+        """Render crisp native-resolution screen-space vectors + projected static scale sheet."""
+        if self._flat_scale_pixmap is not None:
+            sw, sh = self._flat_scale_pixmap.width(), self._flat_scale_pixmap.height()
+            painter.save()
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            transform = QTransform.fromScale(1.0 / sw, 1.0 / sh) * QTransform(
+                *self._homography.to_qt_matrix_args()
+            )
+            painter.setTransform(transform, combine=True)
+            painter.drawPixmap(0, 0, self._flat_scale_pixmap)
+            painter.restore()
+
+        H = self._homography
+        map_pt = lambda u, v: QPointF(*H.map_point(u, v))
+        self._draw_dynamic_scene(painter, map_pt, flash_on, stroke_scale=1.0, lcd_buf_h=0)
+
+    def _draw_dynamic_scene(
+        self,
+        painter: QPainter,
+        map_pt: Callable[[float, float], QPointF],
+        flash_on: bool,
+        stroke_scale: float = 1.0,
+        lcd_buf_h: int = 0,
+    ) -> None:
+        """Draw pips, blind-spot bars, tracked targets, and overtake arrow via map_pt."""
+        frame = self._frame
+
+        if self.wcfg["show_scale_pips"] and frame.targets:
+            self._draw_scale_pips(painter, map_pt, frame.targets, stroke_scale)
+
+        if self.wcfg["show_blind_spot_indicator"]:
+            self._draw_blind_spot(painter, map_pt, frame, flash_on, stroke_scale)
+
+        for target in frame.targets:
+            self._draw_target_marker(painter, map_pt, target, flash_on, stroke_scale, lcd_buf_h)
+
+        if self.wcfg["show_overtake_arrow"] and frame.primary_overtake_dir != OVERTAKE_NONE:
+            self._draw_overtake_arrow(
+                painter,
+                map_pt,
+                frame.primary_overtake_dir,
+                frame.primary_overtake_class,
+                flash_on,
+                stroke_scale,
+            )
+
     # ------------------------------------------------------------------
-    # Vector shape helpers (projected through exact QuadHomography)
+    # Shape & color helpers
     # ------------------------------------------------------------------
 
-    def _map_poly(self, uv_points: Sequence[Tuple[float, float]]) -> QPolygonF:
-        """Project normalized (u, v) polygon vertices through exact homography H."""
-        H = self._homography
-        return QPolygonF([QPointF(*H.map_point(u, v)) for u, v in uv_points])
+    @staticmethod
+    def _poly(map_pt: Callable[[float, float], QPointF], uv_points: Sequence[Tuple[float, float]]) -> QPolygonF:
+        return QPolygonF([map_pt(u, v) for u, v in uv_points])
 
     def _map_pt(self, u: float, v: float) -> QPointF:
         return QPointF(*self._homography.map_point(u, v))
+
+    def _tame_lcd_color(self, col: QColor) -> QColor:
+        """Slightly desaturate & soften harsh neon class colors when LCD mode is active."""
+        if not self._lcd_enabled:
+            return col
+        r, g, b, a = col.red(), col.green(), col.blue(), col.alpha()
+        gray = int(0.299 * r + 0.587 * g + 0.114 * b)
+        # Blend 22% toward luminance gray and tame peak intensity by 10%
+        nr = int((r * 0.78 + gray * 0.22) * 0.90)
+        ng = int((g * 0.78 + gray * 0.22) * 0.90)
+        nb = int((b * 0.78 + gray * 0.22) * 0.90)
+        return QColor(nr, ng, nb, a)
 
     def _class_style(self, class_name: str) -> Tuple[QColor, str]:
         """Resolve class color & short alias from TinyPedal's cfg.user.classes."""
         style = self.cfg.user.classes.get(class_name)
         if style is not None:
-            return QColor(style["color"]), str(style["alias"])
+            return self._tame_lcd_color(QColor(style["color"])), str(style["alias"])
         if class_name:
-            return QColor(random_color_class(class_name)), class_name[:4].upper()
-        return QColor("#0088FF"), ""
+            return self._tame_lcd_color(QColor(random_color_class(class_name))), class_name[:4].upper()
+        return self._tame_lcd_color(QColor("#0088FF")), ""
 
     def _threat_color(self, threat_level: int) -> QColor:
         if threat_level == THREAT_CRITICAL:
@@ -1329,7 +1764,13 @@ class Realtime(Overlay):
             return self._color_caution
         return self._color_safe
 
-    def _draw_scale_pips(self, painter: QPainter, targets: Sequence[TrackedTarget]) -> None:
+    def _draw_scale_pips(
+        self,
+        painter: QPainter,
+        map_pt: Callable[[float, float], QPointF],
+        targets: Sequence[TrackedTarget],
+        stroke_scale: float,
+    ) -> None:
         """Draw live distance & TTC pips along left and right scales."""
         max_d = max(float(self.wcfg["distance_scale_maximum"]), 10.0)
         max_t = max(float(self.wcfg["ttc_scale_maximum"]), 0.5)
@@ -1337,7 +1778,7 @@ class Realtime(Overlay):
         bot_v = 0.90
         span_v = bot_v - top_v
 
-        outline_pen = QPen(self._color_outline, max(self._outline_width * 0.7, 1.2))
+        outline_pen = QPen(self._color_outline, max(self._outline_width * 0.65 * stroke_scale, 1.0))
         outline_pen.setJoinStyle(Qt.MiterJoin)
 
         for target in targets:
@@ -1352,24 +1793,22 @@ class Realtime(Overlay):
             painter.setPen(outline_pen)
             painter.setBrush(QBrush(fill))
 
-            # Left distance scale pip (right-pointing triangle/diamond)
             if self.wcfg["show_distance_scale"] and 0.0 <= target.distance <= max_d:
                 frac = min(max(target.distance / max_d, 0.0), 1.0)
                 v_pos = bot_v - frac * span_v
                 u_base = 0.008
-                pip = self._map_poly((
+                pip = self._poly(map_pt, (
                     (u_base, v_pos - size_v * 0.75),
                     (u_base + size_u * 1.4, v_pos),
                     (u_base, v_pos + size_v * 0.75),
                 ))
                 painter.drawPolygon(pip)
 
-            # Right TTC scale pip (left-pointing triangle)
             if self.wcfg["show_ttc_scale"] and isfinite(target.ttc) and 0.0 <= target.ttc <= max_t:
                 frac = min(max(target.ttc / max_t, 0.0), 1.0)
                 v_pos = bot_v - frac * span_v
                 u_base = 0.992
-                pip = self._map_poly((
+                pip = self._poly(map_pt, (
                     (u_base, v_pos - size_v * 0.75),
                     (u_base - size_u * 1.4, v_pos),
                     (u_base, v_pos + size_v * 0.75),
@@ -1378,7 +1817,15 @@ class Realtime(Overlay):
 
             painter.restore()
 
-    def _draw_target_marker(self, painter: QPainter, target: TrackedTarget, flash_on: bool) -> None:
+    def _draw_target_marker(
+        self,
+        painter: QPainter,
+        map_pt: Callable[[float, float], QPointF],
+        target: TrackedTarget,
+        flash_on: bool,
+        stroke_scale: float,
+        lcd_buf_h: int,
+    ) -> None:
         """Draw Bosch CAS-M marker anchored to approaching car's projected headlights."""
         is_primary = target.rank == 0
         aspect = max(self._monitor_aspect, 0.5)
@@ -1394,7 +1841,6 @@ class Realtime(Overlay):
             fill_col = threat_col
             border_col = self._color_outline
 
-        # Subtle urgency pulse on critical center threats
         opacity = 1.0 if is_primary else self._secondary_opacity
         if target.threat_level == THREAT_CRITICAL and target.overtake_dir == OVERTAKE_NONE and not flash_on:
             opacity *= 0.55
@@ -1402,17 +1848,16 @@ class Realtime(Overlay):
         painter.save()
         painter.setOpacity(opacity)
 
-        pen_outline = QPen(border_col, self._outline_width, Qt.SolidLine, Qt.RoundCap, Qt.MiterJoin)
+        pen_w = max(self._outline_width * stroke_scale, 1.0)
+        pen_outline = QPen(border_col, pen_w, Qt.SolidLine, Qt.FlatCap, Qt.MiterJoin)
 
         u = target.u
         v_pin = target.v
         v_body = target.display_v
 
-        # Diamond pin dimensions in normalized UV (aspect-corrected so diamond looks square)
         pin_u = 0.017 * s
         pin_v = pin_u * aspect
 
-        # Determine pin fill (dual-channel: class color in Threat + Class Badge mode for faster/all classes)
         show_badge = (
             self.wcfg["show_class_badge"]
             and self._color_mode != COLOR_MODE_PURE_THREAT
@@ -1421,11 +1866,11 @@ class Realtime(Overlay):
         pin_fill = class_col if (show_badge and self._color_mode != COLOR_MODE_CLASS_FILL) else fill_col
 
         if target.threat_level == THREAT_SAFE:
-            # Green Safe state (matching reference image 1): crisp green diamond over car
+            # Simple, authentic Bosch motorsport green diamond over approaching car
             du = 0.036 * s
             dv = du * aspect
             vc = v_body - dv * 0.55
-            diamond = self._map_poly((
+            diamond = self._poly(map_pt, (
                 (u, vc - dv),
                 (u + du, vc),
                 (u, vc + dv),
@@ -1436,114 +1881,119 @@ class Realtime(Overlay):
             painter.drawPolygon(diamond)
 
             if show_badge and self._color_mode != COLOR_MODE_CLASS_FILL:
-                # Inner class-colored diamond accent
-                idu = du * 0.42
-                idv = dv * 0.42
-                inner = self._map_poly((
-                    (u, vc - idv),
-                    (u + idu, vc),
-                    (u, vc + idv),
-                    (u - idu, vc),
-                ))
-                painter.setPen(QPen(self._color_outline, max(self._outline_width * 0.55, 1.0)))
-                painter.setBrush(QBrush(class_col))
-                painter.drawPolygon(inner)
-                self._draw_class_tag(painter, u, vc - dv - 0.025, class_alias, class_col)
+                self._draw_class_tag(painter, map_pt, u, vc - dv - 0.028, class_alias, class_col, lcd_buf_h)
 
         else:
-            # Caution (Yellow) & Critical (Red) Bosch CAS-M V-chevron + vertical stem + anchor diamond
-            # Matches FIA Insights reference image 2 closely
-            half_w = 0.088 * s
-            tip_v = v_body - pin_v * 2.1
-            stem_top = self._map_pt(u, tip_v)
-            stem_bot = self._map_pt(u, v_pin - pin_v * 0.85)
+            # Bold Bosch CAS-M V-chevron + vertical stem + headlight anchor diamond
+            half_w = 0.086 * s
+            tip_v = v_body - pin_v * 2.0
+            stem_top = map_pt(u, tip_v)
+            stem_bot = map_pt(u, v_pin - pin_v * 0.85)
 
-            # Vertical stem connecting chevron tip down to headlight diamond pin
-            painter.setPen(QPen(self._color_outline, max(self._outline_width * 1.15, 2.0), Qt.SolidLine, Qt.RoundCap))
+            painter.setPen(QPen(self._color_outline, max(pen_w * 1.1, 1.2), Qt.SolidLine, Qt.FlatCap))
             painter.drawLine(stem_top, stem_bot)
 
-            # Bold V-chevron polygon (6 vertices)
-            wing_drop = 0.082 * s * aspect
+            wing_drop = 0.080 * s * aspect
             wing_thick = 0.044 * s * aspect
-            notch_drop = 0.032 * s * aspect
+            notch_drop = 0.030 * s * aspect
             chevron_uv = (
-                (u, tip_v),                                     # bottom tip pointing at car
-                (u + half_w, tip_v - wing_drop),                # outer right lower
-                (u + half_w, tip_v - wing_drop - wing_thick),   # outer right upper
-                (u, tip_v - wing_drop - wing_thick + notch_drop),  # top center V-notch
-                (u - half_w, tip_v - wing_drop - wing_thick),   # outer left upper
-                (u - half_w, tip_v - wing_drop),                # outer left lower
+                (u, tip_v),
+                (u + half_w, tip_v - wing_drop),
+                (u + half_w, tip_v - wing_drop - wing_thick),
+                (u, tip_v - wing_drop - wing_thick + notch_drop),
+                (u - half_w, tip_v - wing_drop - wing_thick),
+                (u - half_w, tip_v - wing_drop),
             )
             painter.setPen(pen_outline)
             painter.setBrush(QBrush(fill_col))
-            painter.drawPolygon(self._map_poly(chevron_uv))
+            painter.drawPolygon(self._poly(map_pt, chevron_uv))
 
-            # Anchor diamond pinned directly over headlights
-            diamond_pin = self._map_poly((
+            diamond_pin = self._poly(map_pt, (
                 (u, v_pin - pin_v),
                 (u + pin_u, v_pin),
                 (u, v_pin + pin_v),
                 (u - pin_u, v_pin),
             ))
-            painter.setPen(QPen(self._color_outline, max(self._outline_width * 0.9, 1.5)))
+            painter.setPen(QPen(self._color_outline, max(pen_w * 0.9, 1.0)))
             painter.setBrush(QBrush(pin_fill))
             painter.drawPolygon(diamond_pin)
 
             if show_badge and class_alias:
                 top_v = tip_v - wing_drop - wing_thick
-                self._draw_class_tag(painter, u, top_v - 0.022, class_alias, class_col)
+                self._draw_class_tag(painter, map_pt, u, top_v - 0.025, class_alias, class_col, lcd_buf_h)
 
         painter.restore()
 
     def _draw_class_tag(
-        self, painter: QPainter, u: float, v: float, alias: str, class_col: QColor
+        self,
+        painter: QPainter,
+        map_pt: Callable[[float, float], QPointF],
+        u: float,
+        v: float,
+        alias: str,
+        class_col: QColor,
+        lcd_buf_h: int = 0,
     ) -> None:
-        """Draw crisp compact multiclass badge (e.g. HY, LMP2) above a marker."""
+        """Draw compact multiclass badge (e.g. HY, LMP2) scaled to LCD or screen resolution."""
         if not alias:
             return
-        pt = self._map_pt(u, max(v, 0.07))
+        pt = map_pt(u, max(v, 0.08))
         painter.save()
-        painter.setFont(self._font_badge)
-        fm = QFontMetrics(self._font_badge)
+        if lcd_buf_h > 0:
+            font = QFont(self._font_badge)
+            font.setPixelSize(max(int(round(lcd_buf_h * 0.068)), 8))
+            pad_x = max(int(round(lcd_buf_h * 0.018)), 2)
+            pad_y = 1
+            border_w = 1.0
+        else:
+            font = self._font_badge
+            pad_x = 5
+            pad_y = 1
+            border_w = 1.4
+
+        painter.setFont(font)
+        fm = QFontMetrics(font)
         tw = fm.horizontalAdvance(alias)
         th = fm.height()
-        pad_x = 5
-        pad_y = 1
         rect = QRectF(
             pt.x() - tw * 0.5 - pad_x,
             pt.y() - th * 0.5 - pad_y,
             tw + pad_x * 2,
             th + pad_y * 2,
         )
-        painter.setPen(QPen(self._color_outline, 1.4))
+        painter.setPen(QPen(self._color_outline, border_w))
         painter.setBrush(QBrush(class_col))
-        painter.drawRoundedRect(rect, 3.0, 3.0)
-        # Contrast text (black on bright class colors, white on dark)
+        if lcd_buf_h > 0:
+            painter.drawRect(rect)
+        else:
+            painter.drawRoundedRect(rect, 3.0, 3.0)
         luma = 0.299 * class_col.red() + 0.587 * class_col.green() + 0.114 * class_col.blue()
-        painter.setPen(QColor("#000000") if luma > 155 else QColor("#FFFFFF"))
+        painter.setPen(QColor("#101010") if luma > 145 else QColor("#ECEFF4"))
         painter.drawText(rect, Qt.AlignCenter, alias)
         painter.restore()
 
     def _draw_overtake_arrow(
         self,
         painter: QPainter,
+        map_pt: Callable[[float, float], QPointF],
         direction: int,
         class_name: str,
         flash_on: bool,
+        stroke_scale: float,
     ) -> None:
-        """Draw bold horizontal directional red overtake arrow (matches reference image 4)."""
+        """Draw bold horizontal directional red overtake arrow."""
         if not flash_on and self._flash_enabled:
             return
 
         s = self._overtake_scale
         v_mid = 0.34
         half_shaft = 0.036 * s
-        half_head = 0.115 * s
-        head_len = 0.125 * s
+        half_head = 0.112 * s
+        head_len = 0.122 * s
 
         if direction == OVERTAKE_LEFT:
             tip_u = 0.075
-            tail_u = min(0.075 + 0.42 * s, 0.56)
+            tail_u = min(0.075 + 0.40 * s, 0.54)
             neck_u = tip_u + head_len
             arrow_uv = (
                 (tip_u, v_mid),
@@ -1556,7 +2006,7 @@ class Realtime(Overlay):
             )
         else:
             tip_u = 0.925
-            tail_u = max(0.925 - 0.42 * s, 0.44)
+            tail_u = max(0.925 - 0.40 * s, 0.46)
             neck_u = tip_u - head_len
             arrow_uv = (
                 (tip_u, v_mid),
@@ -1575,20 +2025,27 @@ class Realtime(Overlay):
             fill_col, _ = self._class_style(class_name)
             border_col = self._color_overtake
 
-        pen = QPen(border_col, max(self._outline_width * 1.15, 2.0), Qt.SolidLine, Qt.RoundCap, Qt.MiterJoin)
+        pen = QPen(border_col, max(self._outline_width * 1.05 * stroke_scale, 1.1), Qt.SolidLine, Qt.FlatCap, Qt.MiterJoin)
         painter.setPen(pen)
         painter.setBrush(QBrush(fill_col))
-        painter.drawPolygon(self._map_poly(arrow_uv))
+        painter.drawPolygon(self._poly(map_pt, arrow_uv))
         painter.restore()
 
-    def _draw_blind_spot(self, painter: QPainter, frame: RearRadarFrame, flash_on: bool) -> None:
+    def _draw_blind_spot(
+        self,
+        painter: QPainter,
+        map_pt: Callable[[float, float], QPointF],
+        frame: RearRadarFrame,
+        flash_on: bool,
+        stroke_scale: float,
+    ) -> None:
         """Draw left/right side-by-side blind-spot edge bars + corner blocks."""
         bs = frame.blind_spot
         if bs.left_level == BLIND_NONE and bs.right_level == BLIND_NONE:
             return
 
         painter.save()
-        pen = QPen(self._color_outline, max(self._outline_width * 0.85, 1.5))
+        pen = QPen(self._color_outline, max(self._outline_width * 0.8 * stroke_scale, 1.0))
 
         for side, level in ((-1, bs.left_level), (1, bs.right_level)):
             if level == BLIND_NONE:
@@ -1597,7 +2054,7 @@ class Realtime(Overlay):
             if is_crit and self._flash_enabled and not flash_on:
                 painter.setOpacity(0.45)
             else:
-                painter.setOpacity(0.95)
+                painter.setOpacity(0.92)
             col = self._color_blind_critical if is_crit else self._color_blind_nearby
             painter.setPen(pen)
             painter.setBrush(QBrush(col))
@@ -1610,8 +2067,7 @@ class Realtime(Overlay):
                 u0, u1 = 1.0 - bar_w, 1.0
                 corner_u0, corner_u1 = 0.915, 1.0
 
-            # Vertical edge warning bar
-            bar_poly = self._map_poly((
+            bar_poly = self._poly(map_pt, (
                 (u0, 0.14),
                 (u1, 0.14),
                 (u1, 0.86),
@@ -1619,8 +2075,7 @@ class Realtime(Overlay):
             ))
             painter.drawPolygon(bar_poly)
 
-            # Bottom corner warning block (like reference image 4)
-            corner_poly = self._map_poly((
+            corner_poly = self._poly(map_pt, (
                 (corner_u0, 0.84),
                 (corner_u1, 0.84),
                 (corner_u1, 1.0),

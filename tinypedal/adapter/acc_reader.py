@@ -1032,6 +1032,10 @@ class Vehicle(_reader.Vehicle, DataAdapter):
             (-sin_y, 0.0, -cos_y),
         )
 
+    def rotation_velocity(self, index: int | None = None) -> tuple[float, float, float]:
+        """Local angular velocity (pitch_x, yaw_y, roll_z) in radians/sec"""
+        return 0.0, 0.0, 0.0
+
     def position_xyz(self, index: int | None = None) -> tuple[float, float, float]:
         """Raw x,y,z position (meters)"""
         if index is None:

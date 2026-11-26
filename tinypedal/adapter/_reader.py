@@ -704,6 +704,10 @@ class Vehicle(ABC):
         """3x3 local-to-world orientation matrix rows (local +X=left, +Y=up, +Z=rear)"""
 
     @abstractmethod
+    def rotation_velocity(self, index: int | None = None) -> tuple[float, float, float]:
+        """Local angular velocity (pitch_x, yaw_y, roll_z) in radians/sec"""
+
+    @abstractmethod
     def position_xyz(self, index: int | None = None) -> tuple[float, float, float]:
         """Raw x,y,z position (meters)"""
 

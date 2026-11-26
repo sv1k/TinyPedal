@@ -76,6 +76,7 @@ SHORTCUTS_GENERAL = generate_shortcut_setting(
         "pace_notes_playback",
         "cycle_deltabest_source",
         "rear_radar_calibrate",
+        "rear_radar_debug",
         "restart_application",
         "quit_application",
     ),

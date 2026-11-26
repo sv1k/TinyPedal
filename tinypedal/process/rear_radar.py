@@ -26,7 +26,7 @@ hysteresis, and multi-car threat logic can be unit-tested deterministically.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import cos, exp, hypot, isfinite, radians, sin, tan
+from math import asin, atan2, cos, degrees, exp, hypot, isfinite, radians, sin, tan
 from typing import Iterable, Mapping, Sequence, Tuple
 
 from ..calculation import circular_position_relative
@@ -53,6 +53,13 @@ BLIND_CRITICAL = 2
 COLOR_MODE_THREAT_CLASS_BADGE = "Threat + Class Badge"
 COLOR_MODE_PURE_THREAT = "Threat Only"
 COLOR_MODE_CLASS_FILL = "Class Fill + Threat Border"
+
+# Lateral velocity calculation modes
+LAT_VEL_CORIOLIS = "Coriolis Corrected"
+LAT_VEL_FINITE_DIFF = "Camera Finite-Diff"
+LAT_VEL_RAW = "Raw 3D Velocity"
+
+GRAVITY = 9.80665
 
 # Fallback WEC/endurance class speed tier (lower = faster class) used only when
 # estimated lap times have not yet differentiated classes (e.g. practice out-lap).
@@ -130,8 +137,10 @@ class RearRadarConfig:
 
     # Threat thresholds
     caution_distance: float = 22.0
+    caution_proximity_distance: float = 12.0   # yellow even at matched speed when very close
     critical_distance: float = 10.0
-    danger_proximity_distance: float = 5.0
+    critical_min_closing_speed: float = 1.5    # m/s required for critical distance trigger
+    danger_proximity_distance: float = 3.5     # bumper-to-bumper unconditional critical
     caution_ttc: float = 3.5
     faster_class_caution_ttc: float = 4.5
     critical_ttc: float = 1.5
@@ -140,10 +149,14 @@ class RearRadarConfig:
     # Overtake / dive-bomb prediction
     overtake_max_distance: float = 32.0
     overtake_ttc: float = 2.0
+    overtake_min_closing_speed: float = 2.0   # m/s (~7.2 km/h) minimum closing speed for dive arrow
+    overtake_confirm_time: float = 0.12       # seconds sustained lateral commit before firing arrow
     overtake_prediction_time: float = 1.5
-    overtake_lateral_threshold: float = 0.90  # meters from centerline at t_pred
-    overtake_lateral_speed: float = 0.40      # m/s lateral speed supporting commit
-    overtake_min_offset: float = 0.35         # meters immediate lateral offset supporting commit
+    overtake_lateral_threshold: float = 0.95  # meters from centerline at t_pred
+    overtake_lateral_speed: float = 0.50      # m/s lateral speed supporting commit
+    overtake_min_offset: float = 0.45         # meters immediate lateral offset supporting commit
+    lateral_velocity_source: str = LAT_VEL_CORIOLIS
+    omega_compensation_sign: float = 1.0      # +1 standard right-hand, -1 inverted, 0 disabled
 
     # Blind-spot / side-by-side overlap zone (meters, CG-to-CG)
     blind_spot_ahead_distance: float = 4.8
@@ -178,18 +191,24 @@ class RearRadarConfig:
             distance_scale_max=max(float(wcfg.get("distance_scale_maximum", 80.0)), 10.0),
             ttc_scale_max=max(float(wcfg.get("ttc_scale_maximum", 3.0)), 0.5),
             caution_distance=max(float(wcfg.get("caution_distance_threshold", 22.0)), 1.0),
+            caution_proximity_distance=max(float(wcfg.get("caution_proximity_distance", 12.0)), 0.5),
             critical_distance=max(float(wcfg.get("critical_distance_threshold", 10.0)), 0.5),
-            danger_proximity_distance=max(float(wcfg.get("danger_proximity_distance", 5.0)), 0.5),
+            critical_min_closing_speed=max(float(wcfg.get("critical_minimum_closing_speed", 1.5)), 0.0),
+            danger_proximity_distance=max(float(wcfg.get("danger_proximity_distance", 3.5)), 0.5),
             caution_ttc=max(float(wcfg.get("caution_ttc_threshold", 3.5)), 0.2),
             faster_class_caution_ttc=max(float(wcfg.get("faster_class_caution_ttc_threshold", 4.5)), 0.2),
             critical_ttc=max(float(wcfg.get("critical_ttc_threshold", 1.5)), 0.1),
             min_closing_speed=max(float(wcfg.get("minimum_closing_speed", 0.5)), 0.05),
             overtake_max_distance=max(float(wcfg.get("overtake_maximum_distance", 32.0)), 5.0),
             overtake_ttc=max(float(wcfg.get("overtake_ttc_threshold", 2.0)), 0.2),
+            overtake_min_closing_speed=max(float(wcfg.get("overtake_minimum_closing_speed", 2.0)), 0.0),
+            overtake_confirm_time=max(float(wcfg.get("overtake_confirm_time", 0.12)), 0.0),
             overtake_prediction_time=max(float(wcfg.get("overtake_prediction_time", 1.5)), 0.2),
-            overtake_lateral_threshold=max(float(wcfg.get("overtake_lateral_threshold", 0.9)), 0.2),
-            overtake_lateral_speed=max(float(wcfg.get("overtake_lateral_speed_threshold", 0.4)), 0.05),
-            overtake_min_offset=max(float(wcfg.get("overtake_minimum_lateral_offset", 0.35)), 0.05),
+            overtake_lateral_threshold=max(float(wcfg.get("overtake_lateral_threshold", 0.95)), 0.2),
+            overtake_lateral_speed=max(float(wcfg.get("overtake_lateral_speed_threshold", 0.5)), 0.05),
+            overtake_min_offset=max(float(wcfg.get("overtake_minimum_lateral_offset", 0.45)), 0.05),
+            lateral_velocity_source=str(wcfg.get("rear_radar_lateral_velocity_source", LAT_VEL_CORIOLIS)),
+            omega_compensation_sign=float(wcfg.get("coriolis_compensation_sign", 1.0)),
             blind_spot_ahead_distance=max(float(wcfg.get("blind_spot_ahead_distance", 4.8)), 0.5),
             blind_spot_behind_distance=max(float(wcfg.get("blind_spot_behind_distance", 3.2)), 0.5),
             blind_spot_side_range=max(float(wcfg.get("blind_spot_side_range", 4.5)), 1.0),
@@ -204,6 +223,58 @@ class RearRadarConfig:
             hysteresis_margin=max(float(wcfg.get("threat_hysteresis_margin", 0.15)), 0.0),
             mirror_horizontal=bool(wcfg.get("enable_mirror_horizontal", True)),
         )
+
+
+@dataclass(frozen=True)
+class MotionCompensationConfig:
+    """Cockpit camera motion compensation (LMU Stabilise Horizon + optional G-force head physics)."""
+
+    enabled: bool = True
+    cockpit_vfov: float = 50.0          # Player cockpit vertical FOV in degrees
+    horizon_pitch_gain: float = 0.25    # Stabilise Horizon pitch gain (0=Off, ~0.25=Low, ~0.55=Med, ~0.85=High)
+    horizon_roll_gain: float = 0.25     # Stabilise Horizon roll gain (0=Off, ~0.25=Low, ~0.55=Med, ~0.85=High)
+    horizon_filter_time: float = 0.45   # Low-pass slope tracker time constant (seconds)
+    gforce_sway_x: float = 0.0          # Lateral G horizontal shift (px per G; 0 for Head Physics 0%)
+    gforce_pitch_y: float = 0.0         # Longitudinal G vertical shift (px per G; +braking)
+    gforce_heave_y: float = 0.0         # High-pass vertical bump shift (px per G)
+    gforce_roll_deg: float = 0.0        # Lateral G head roll (deg per G)
+    gforce_zoom: float = 0.0            # Longitudinal G lean-in scale (fraction per G)
+    gforce_filter_time: float = 0.10    # G-force spring smoothing time constant (seconds)
+    max_shift_px: float = 35.0          # Hard translation clamp (px)
+    max_roll_deg: float = 6.0           # Hard roll clamp (degrees)
+
+    @classmethod
+    def from_wcfg(cls, wcfg: Mapping) -> MotionCompensationConfig:
+        return cls(
+            enabled=bool(wcfg.get("enable_motion_compensation", True)),
+            cockpit_vfov=max(min(float(wcfg.get("cockpit_vertical_fov", 50.0)), 140.0), 15.0),
+            horizon_pitch_gain=float(wcfg.get("motion_horizon_pitch_gain", 0.25)),
+            horizon_roll_gain=float(wcfg.get("motion_horizon_roll_gain", 0.25)),
+            horizon_filter_time=max(float(wcfg.get("motion_horizon_filter_time", 0.45)), 0.05),
+            gforce_sway_x=float(wcfg.get("motion_gforce_sway_x", 0.0)),
+            gforce_pitch_y=float(wcfg.get("motion_gforce_pitch_y", 0.0)),
+            gforce_heave_y=float(wcfg.get("motion_gforce_heave_y", 0.0)),
+            gforce_roll_deg=float(wcfg.get("motion_gforce_roll_deg", 0.0)),
+            gforce_zoom=float(wcfg.get("motion_gforce_zoom", 0.0)),
+            gforce_filter_time=max(float(wcfg.get("motion_gforce_filter_time", 0.10)), 0.01),
+            max_shift_px=max(float(wcfg.get("motion_maximum_shift_px", 35.0)), 0.0),
+            max_roll_deg=max(float(wcfg.get("motion_maximum_roll_deg", 6.0)), 0.0),
+        )
+
+
+@dataclass(frozen=True)
+class MotionCompensationState:
+    """Instantaneous cockpit monitor offset applied to the 4-corner quad."""
+
+    dx_px: float = 0.0
+    dy_px: float = 0.0
+    roll_deg: float = 0.0
+    zoom_scale: float = 1.0
+    dpitch_deg: float = 0.0
+    droll_deg: float = 0.0
+    lat_g: float = 0.0
+    lgt_g: float = 0.0
+    vert_g: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -224,11 +295,13 @@ class VehicleSample:
     estimated_laptime: float = 120.0
     is_yellow: bool = False
     has_local_vel: bool = True
+    local_rot: Vec3 = (0.0, 0.0, 0.0)     # (pitch_x, yaw_y, roll_z) rad/s
+    local_accel: Vec3 = (0.0, 0.0, 0.0)   # (lat_x, vert_y, lgt_z) m/s^2
 
 
 @dataclass
 class TrackedTarget:
-    """Processed rear-view target ready for homography vector rendering."""
+    """Processed rear-view target ready for homography vector rendering & diagnostics."""
 
     slot_id: int
     driver_name: str
@@ -237,7 +310,7 @@ class TrackedTarget:
     distance: float          # Bumper-to-camera longitudinal distance (meters)
     lateral_offset: float    # Mirrored screen lateral offset (+right, -left, meters)
     closing_speed: float     # Positive = approaching player (m/s)
-    lateral_speed: float     # Positive = moving right on mirrored display (m/s)
+    lateral_speed: float     # Selected lateral velocity used for prediction (+right, m/s)
     ttc: float               # Time to collision (seconds, inf if not closing)
     u: float                 # Normalized horizontal screen pos [0..1] (pin anchor)
     v: float                 # Normalized vertical screen pos [0..1] (pin anchor)
@@ -248,6 +321,13 @@ class TrackedTarget:
     rank: int = 0            # 0 = highest-priority threat
     proximity_scale: float = 1.0  # Smooth icon scale factor [0.65 .. 1.35]
     is_yellow: bool = False
+    # Diagnostic breakdown (displayed in real-time Debug Window)
+    raw_lateral_speed: float = 0.0
+    corr_lateral_speed: float = 0.0
+    fd_lateral_speed: float = 0.0
+    predicted_lateral: float = 0.0
+    threat_reason: str = ""
+    overtake_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -264,42 +344,58 @@ class BlindSpotState:
 
 @dataclass(frozen=True)
 class RearRadarFrame:
-    """Complete frame output consumed by the Qt painter."""
+    """Complete frame output consumed by the Qt painter & debug HUD."""
 
     targets: Tuple[TrackedTarget, ...] = ()
     blind_spot: BlindSpotState = BlindSpotState()
     primary_overtake_dir: int = OVERTAKE_NONE
     primary_overtake_class: str = ""
     primary_overtake_faster: bool = False
+    debug_targets: Tuple[TrackedTarget, ...] = ()
+    player_yaw_rate: float = 0.0
 
 
 class _SlotFilterState:
-    """Per-slot temporal state for EMA smoothing, finite-diff velocity, and hysteresis."""
+    """Per-slot temporal state for EMA smoothing, finite-diff velocity, debounce, and hysteresis."""
 
     __slots__ = (
         "driver_name",
         "last_time",
         "last_pos",
+        "last_x_cam",
+        "has_x_cam",
         "ema_v_close",
-        "ema_v_lat",
+        "ema_v_lat_raw",
+        "ema_v_lat_corr",
+        "ema_v_lat_fd",
         "vel_initialized",
+        "fd_initialized",
         "threat_level",
         "threat_hold_until",
         "overtake_dir",
         "overtake_hold_until",
+        "overtake_pending_dir",
+        "overtake_pending_since",
     )
 
     def __init__(self, driver_name: str, now: float, pos: Vec3) -> None:
         self.driver_name = driver_name
         self.last_time = now
         self.last_pos = pos
+        self.last_x_cam = 0.0
+        self.has_x_cam = False
         self.ema_v_close = 0.0
-        self.ema_v_lat = 0.0
+        self.ema_v_lat_raw = 0.0
+        self.ema_v_lat_corr = 0.0
+        self.ema_v_lat_fd = 0.0
         self.vel_initialized = False
+        self.fd_initialized = False
         self.threat_level = THREAT_SAFE
         self.threat_hold_until = 0.0
         self.overtake_dir = OVERTAKE_NONE
         self.overtake_hold_until = 0.0
+        self.overtake_pending_dir = OVERTAKE_NONE
+        self.overtake_pending_since = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +462,158 @@ def make_orientation_matrix_ypr(yaw_rad: float = 0.0, pitch_rad: float = 0.0, ro
         (m10, m11, m12),
         (m20, m21, m22),
     )
+
+
+def extract_pitch_roll(m: Mat3) -> Tuple[float, float]:
+    """Extract chassis pitch (nose-up positive) and roll (left-up positive) in radians from 3x3 mOri."""
+    if not is_valid_orientation_matrix(m):
+        return 0.0, 0.0
+    sin_p = -m[1][2]
+    if sin_p > 1.0:
+        sin_p = 1.0
+    elif sin_p < -1.0:
+        sin_p = -1.0
+    pitch = asin(sin_p)
+    roll = atan2(m[1][0], m[1][1])
+    return pitch, roll
+
+
+def apply_motion_to_quad(
+    base_quad: Sequence[Tuple[float, float]],
+    motion: MotionCompensationState,
+    screen_center: Tuple[float, float],
+) -> list[Tuple[float, float]]:
+    """Transform 4 quad corners by cockpit horizon/G-force motion around the cockpit optical center."""
+    if (
+        abs(motion.dx_px) < 1e-3
+        and abs(motion.dy_px) < 1e-3
+        and abs(motion.roll_deg) < 1e-3
+        and abs(motion.zoom_scale - 1.0) < 1e-4
+    ):
+        return list(base_quad)
+
+    cx, cy = screen_center
+    rad = radians(motion.roll_deg)
+    cr, sr = cos(rad), sin(rad)
+    sc = motion.zoom_scale
+    dx, dy = motion.dx_px, motion.dy_px
+
+    out: list[Tuple[float, float]] = []
+    for px, py in base_quad:
+        rx = (px - cx) * sc
+        ry = (py - cy) * sc
+        nx = cx + (rx * cr - ry * sr) + dx
+        ny = cy + (rx * sr + ry * cr) + dy
+        out.append((nx, ny))
+    return out
+
+
+class CockpitMotionCompensator:
+    """Compensates cockpit dashboard motion from LMU Stabilise Horizon & optional G-force head physics."""
+
+    def __init__(self, config: MotionCompensationConfig | None = None) -> None:
+        self.cfg = config or MotionCompensationConfig()
+        self._initialized = False
+        self._ema_pitch = 0.0
+        self._ema_roll = 0.0
+        self._ema_lat_g = 0.0
+        self._ema_lgt_g = 0.0
+        self._ema_vert_g = 0.0
+        self._ema_vert_baseline = 0.0
+        self._last_time = -1.0
+
+    def reset(self) -> None:
+        """Reset all filter states (call on vehicle reset or session change)."""
+        self._initialized = False
+        self._ema_pitch = 0.0
+        self._ema_roll = 0.0
+        self._ema_lat_g = 0.0
+        self._ema_lgt_g = 0.0
+        self._ema_vert_g = 0.0
+        self._ema_vert_baseline = 0.0
+        self._last_time = -1.0
+
+    def set_config(self, config: MotionCompensationConfig) -> None:
+        self.cfg = config
+
+    def update(
+        self,
+        ori_matrix: Mat3,
+        local_accel: Vec3,
+        screen_height: float,
+        now_time: float,
+    ) -> MotionCompensationState:
+        """Compute instantaneous screen-space (dx, dy, roll_deg, zoom) for the cockpit monitor quad."""
+        cfg = self.cfg
+        if not cfg.enabled or screen_height <= 10.0:
+            return MotionCompensationState()
+
+        pitch, roll = extract_pitch_roll(ori_matrix)
+        lat_g = local_accel[0] / GRAVITY
+        vert_g = local_accel[1] / GRAVITY
+        lgt_g = local_accel[2] / GRAVITY  # +positive when braking in LMU
+
+        if not self._initialized or self._last_time < 0.0 or now_time < self._last_time or (now_time - self._last_time) > 1.0:
+            self._initialized = True
+            self._ema_pitch = pitch
+            self._ema_roll = roll
+            self._ema_lat_g = lat_g
+            self._ema_lgt_g = lgt_g
+            self._ema_vert_baseline = vert_g
+            self._ema_vert_g = 0.0
+            self._last_time = now_time
+            return MotionCompensationState(lat_g=lat_g, lgt_g=lgt_g, vert_g=0.0)
+
+        dt = min(max(now_time - self._last_time, 1e-4), 0.2)
+        self._last_time = now_time
+
+        # 1. Stabilise Horizon: track smoothed road slope, measure high-pass chassis pitch/roll delta
+        alpha_h = 1.0 - exp(-dt / max(cfg.horizon_filter_time, 0.05))
+        self._ema_pitch += alpha_h * (pitch - self._ema_pitch)
+        self._ema_roll += alpha_h * (roll - self._ema_roll)
+        dpitch = pitch - self._ema_pitch
+        droll = roll - self._ema_roll
+
+        # Convert angular pitch delta to screen pixels using cockpit vertical FOV
+        # Nose-down (dpitch < 0) with stabilised horizon -> dashboard drops DOWN on screen (+dy)
+        # Nose-up (dpitch > 0) -> dashboard rises UP on screen (-dy)
+        focal_px = (screen_height * 0.5) / max(tan(radians(cfg.cockpit_vfov * 0.5)), 0.1)
+        horizon_dy = -dpitch * focal_px * cfg.horizon_pitch_gain
+        horizon_roll_deg = -degrees(droll) * cfg.horizon_roll_gain
+
+        # 2. Optional G-force Head Physics spring-filtered sway / heave / lean
+        alpha_g = 1.0 - exp(-dt / max(cfg.gforce_filter_time, 0.01))
+        self._ema_lat_g += alpha_g * (lat_g - self._ema_lat_g)
+        self._ema_lgt_g += alpha_g * (lgt_g - self._ema_lgt_g)
+        # High-pass vertical G so sustained hills/gravity don't bias vertical heave
+        self._ema_vert_baseline += alpha_h * (vert_g - self._ema_vert_baseline)
+        vert_bump_g = vert_g - self._ema_vert_baseline
+        self._ema_vert_g += alpha_g * (vert_bump_g - self._ema_vert_g)
+
+        dx_px = -self._ema_lat_g * cfg.gforce_sway_x
+        dy_px = horizon_dy - self._ema_lgt_g * cfg.gforce_pitch_y - self._ema_vert_g * cfg.gforce_heave_y
+        roll_deg = horizon_roll_deg + self._ema_lat_g * cfg.gforce_roll_deg
+        zoom_scale = 1.0 + self._ema_lgt_g * cfg.gforce_zoom
+
+        # Clamp to safe bounds so crashes/spins never fling overlay off-screen
+        max_s = cfg.max_shift_px
+        dx_px = max(min(dx_px, max_s), -max_s)
+        dy_px = max(min(dy_px, max_s), -max_s)
+        max_r = cfg.max_roll_deg
+        roll_deg = max(min(roll_deg, max_r), -max_r)
+        zoom_scale = max(min(zoom_scale, 1.12), 0.90)
+
+        return MotionCompensationState(
+            dx_px=dx_px,
+            dy_px=dy_px,
+            roll_deg=roll_deg,
+            zoom_scale=zoom_scale,
+            dpitch_deg=degrees(dpitch),
+            droll_deg=degrees(droll),
+            lat_g=self._ema_lat_g,
+            lgt_g=self._ema_lgt_g,
+            vert_g=self._ema_vert_g,
+        )
 
 
 def compute_monitor_aspect(quad_px: Sequence[Tuple[float, float]]) -> float:
@@ -712,29 +960,67 @@ class RearRadarTracker:
                 opp_vel_world[2] - plr_vel_world[2],
             )
             v_left, _v_up, v_rear = mat3_t_mul_vec(plr_ori, v_rel_world)
-            raw_v_close = -v_rear  # positive = closing toward player's rear bumper
+
+            # Rotating-frame Coriolis term (omega_player x r_local) cancels road curvature & yaw sweeps
+            wx, wy, wz = player.local_rot
+            om_sign = cfg.omega_compensation_sign
+            cross_x = (wy * rel_rear - wz * rel_up) * om_sign
+            cross_z = (wx * rel_up - wy * rel_left) * om_sign
+
+            v_left_corr = v_left - cross_x
+            v_rear_corr = v_rear - cross_z
+
+            raw_v_close = -v_rear_corr  # positive = closing toward player's rear bumper
             raw_v_lat = -v_left if camera.mirror_horizontal else v_left
+            corr_v_lat = -v_left_corr if camera.mirror_horizontal else v_left_corr
+
+            # Camera-space finite-difference lateral velocity (coordinate-convention immune cross-check)
+            if state.has_x_cam and dt_slot > 1e-4:
+                inst_fd_lat = (x_cam - state.last_x_cam) / dt_slot
+                # Clamp single-tick spikes
+                inst_fd_lat = max(min(inst_fd_lat, 25.0), -25.0)
+            else:
+                inst_fd_lat = corr_v_lat
 
             # dt-aware EMA velocity smoothing (eliminates netcode jitter)
             if not state.vel_initialized or cfg.velocity_smoothing_tau <= 1e-4 or dt_slot <= 0.0:
                 state.ema_v_close = raw_v_close
-                state.ema_v_lat = raw_v_lat
+                state.ema_v_lat_raw = raw_v_lat
+                state.ema_v_lat_corr = corr_v_lat
+                state.ema_v_lat_fd = inst_fd_lat
                 state.vel_initialized = True
+                state.fd_initialized = state.has_x_cam
             else:
                 alpha = 1.0 - exp(-min(dt_slot, 0.25) / cfg.velocity_smoothing_tau)
                 state.ema_v_close += alpha * (raw_v_close - state.ema_v_close)
-                state.ema_v_lat += alpha * (raw_v_lat - state.ema_v_lat)
+                state.ema_v_lat_raw += alpha * (raw_v_lat - state.ema_v_lat_raw)
+                state.ema_v_lat_corr += alpha * (corr_v_lat - state.ema_v_lat_corr)
+                if not state.fd_initialized:
+                    state.ema_v_lat_fd = inst_fd_lat
+                    state.fd_initialized = True
+                else:
+                    state.ema_v_lat_fd += alpha * (inst_fd_lat - state.ema_v_lat_fd)
 
-            v_close = state.ema_v_close
-            v_lat = state.ema_v_lat
+            state.last_x_cam = x_cam
+            state.has_x_cam = True
             state.last_time = now
             state.last_pos = opp.pos_xyz
 
+            v_close = state.ema_v_close
+            if cfg.lateral_velocity_source == LAT_VEL_FINITE_DIFF:
+                v_lat = state.ema_v_lat_fd
+            elif cfg.lateral_velocity_source == LAT_VEL_RAW:
+                v_lat = state.ema_v_lat_raw
+            else:
+                v_lat = state.ema_v_lat_corr
+
             ttc = (z_cam / v_close) if v_close >= cfg.min_closing_speed else float("inf")
 
-            # Evaluate Bosch CAS-M threat state + hysteresis
-            threat = self._evaluate_threat(state, z_cam, v_close, ttc, is_faster, now)
-            overtake_dir = self._evaluate_overtake(state, threat, x_cam, z_cam, v_lat, ttc, is_faster, now)
+            # Evaluate Bosch CAS-M threat state + hysteresis + diagnostic reasons
+            threat, threat_reason = self._evaluate_threat(state, z_cam, v_close, ttc, is_faster, now)
+            overtake_dir, x_pred, overtake_reason = self._evaluate_overtake(
+                state, threat, x_cam, z_cam, v_close, v_lat, ttc, is_faster, now
+            )
 
             # Composite urgency score (higher = more urgent)
             ttc_term = (10.0 / max(ttc, 0.25)) if isfinite(ttc) else 0.0
@@ -766,6 +1052,12 @@ class RearRadarTracker:
                     urgency=urgency,
                     proximity_scale=prox_scale,
                     is_yellow=opp.is_yellow,
+                    raw_lateral_speed=state.ema_v_lat_raw,
+                    corr_lateral_speed=state.ema_v_lat_corr,
+                    fd_lateral_speed=state.ema_v_lat_fd,
+                    predicted_lateral=x_pred,
+                    threat_reason=threat_reason,
+                    overtake_reason=overtake_reason,
                 )
             )
 
@@ -777,8 +1069,9 @@ class RearRadarTracker:
 
         # Sort highest urgency first, cap to max_tracked_vehicles
         candidates.sort(key=lambda t: t.urgency, reverse=True)
+        debug_targets = tuple(candidates[:5])
         top_targets = candidates[: cfg.max_tracked_vehicles]
-        for rank, target in enumerate(top_targets):
+        for rank, target in enumerate(candidates[:5]):
             target.rank = rank
 
         # De-conflict overlapping screen-space chevrons (nudge lower-priority chevrons slightly up)
@@ -811,6 +1104,8 @@ class RearRadarTracker:
             primary_overtake_dir=primary_overtake_dir,
             primary_overtake_class=primary_overtake_cls,
             primary_overtake_faster=primary_overtake_faster,
+            debug_targets=debug_targets,
+            player_yaw_rate=player.local_rot[1],
         )
 
     def _get_or_update_slot(
@@ -837,57 +1132,66 @@ class RearRadarTracker:
         ttc: float,
         is_faster: bool,
         now: float,
-    ) -> int:
-        """Evaluate CAS-M threat level with instant escalation and asymmetric hysteresis."""
+    ) -> Tuple[int, str]:
+        """Evaluate CAS-M threat level with instant escalation, closing-speed gates & hysteresis."""
         cfg = self.cfg
         caution_ttc = cfg.faster_class_caution_ttc if is_faster else cfg.caution_ttc
 
-        if (
-            ttc <= cfg.critical_ttc
-            or (dist <= cfg.critical_distance and v_close >= -1.0)
-            or dist <= cfg.danger_proximity_distance
-        ):
+        if dist <= cfg.danger_proximity_distance:
             raw_threat = THREAT_CRITICAL
-        elif (
-            ttc <= caution_ttc
-            or (dist <= cfg.caution_distance and v_close >= cfg.min_closing_speed)
-        ):
+            reason = f"prox<={cfg.danger_proximity_distance:.1f}m"
+        elif ttc <= cfg.critical_ttc:
+            raw_threat = THREAT_CRITICAL
+            reason = f"ttc<={cfg.critical_ttc:.1f}s"
+        elif dist <= cfg.critical_distance and v_close >= cfg.critical_min_closing_speed:
+            raw_threat = THREAT_CRITICAL
+            reason = f"d<={cfg.critical_distance:.0f}m&vc>={cfg.critical_min_closing_speed:.1f}"
+        elif ttc <= caution_ttc:
             raw_threat = THREAT_CAUTION
+            reason = f"ttc<={caution_ttc:.1f}s"
+        elif dist <= cfg.caution_distance and v_close >= cfg.min_closing_speed:
+            raw_threat = THREAT_CAUTION
+            reason = f"d<={cfg.caution_distance:.0f}m&vc>={cfg.min_closing_speed:.1f}"
+        elif dist <= cfg.caution_proximity_distance:
+            raw_threat = THREAT_CAUTION
+            reason = f"close<={cfg.caution_proximity_distance:.0f}m"
         else:
             raw_threat = THREAT_SAFE
+            reason = "safe"
 
         prev = state.threat_level
         if raw_threat >= prev:
             state.threat_level = raw_threat
             if raw_threat > THREAT_SAFE:
                 state.threat_hold_until = now + cfg.hysteresis_hold_time
-            return raw_threat
+            return raw_threat, reason
 
         # De-escalation requires hold timer expiry AND hysteresis margin clearance
         if now < state.threat_hold_until:
-            return prev
+            return prev, f"hold({state.threat_hold_until - now:.2f}s)"
 
         m = 1.0 + cfg.hysteresis_margin
         if prev == THREAT_CRITICAL:
             still_crit = (
-                ttc <= cfg.critical_ttc * m
-                or (dist <= cfg.critical_distance * m and v_close >= -0.5)
-                or dist <= cfg.danger_proximity_distance * m
+                dist <= cfg.danger_proximity_distance * m
+                or ttc <= cfg.critical_ttc * m
+                or (dist <= cfg.critical_distance * m and v_close >= cfg.critical_min_closing_speed * 0.7)
             )
             if still_crit:
-                return THREAT_CRITICAL
+                return THREAT_CRITICAL, "hyst_crit"
         elif prev == THREAT_CAUTION:
             still_caut = (
                 ttc <= caution_ttc * m
                 or (dist <= cfg.caution_distance * m and v_close >= cfg.min_closing_speed * 0.7)
+                or dist <= cfg.caution_proximity_distance * m
             )
             if still_caut:
-                return THREAT_CAUTION
+                return THREAT_CAUTION, "hyst_caut"
 
         state.threat_level = raw_threat
         if raw_threat > THREAT_SAFE:
             state.threat_hold_until = now + cfg.hysteresis_hold_time
-        return raw_threat
+        return raw_threat, reason
 
     def _evaluate_overtake(
         self,
@@ -895,41 +1199,71 @@ class RearRadarTracker:
         threat: int,
         x_screen: float,
         z_dist: float,
+        v_close: float,
         v_lat: float,
         ttc: float,
         is_faster: bool,
         now: float,
-    ) -> int:
-        """Detect committed left/right overtake or dive-bomb with latch hysteresis."""
+    ) -> Tuple[int, float, str]:
+        """Detect committed left/right overtake or dive-bomb requiring real closing speed & debounce."""
         cfg = self.cfg
-        eligible = (
-            threat == THREAT_CRITICAL
-            or (is_faster and z_dist <= cfg.overtake_max_distance and ttc <= cfg.overtake_ttc)
-        )
+        t_pred = min(ttc, cfg.overtake_prediction_time) if isfinite(ttc) else 0.0
+        x_pred = x_screen + v_lat * t_pred
 
         raw_dir = OVERTAKE_NONE
-        if eligible and z_dist <= cfg.overtake_max_distance:
-            t_pred = min(ttc, cfg.overtake_prediction_time) if isfinite(ttc) else 0.6
-            x_pred = x_screen + v_lat * t_pred
+        reason = "none"
+
+        if z_dist > cfg.overtake_max_distance:
+            reason = f"d>{cfg.overtake_max_distance:.0f}m"
+        elif v_close < cfg.overtake_min_closing_speed:
+            reason = f"vc<{cfg.overtake_min_closing_speed:.1f}"
+        elif ttc > cfg.overtake_ttc:
+            reason = f"ttc>{cfg.overtake_ttc:.1f}s"
+        elif threat < THREAT_CRITICAL and not is_faster:
+            reason = "not_crit"
+        else:
             if x_pred <= -cfg.overtake_lateral_threshold and (
                 x_screen <= -cfg.overtake_min_offset or v_lat <= -cfg.overtake_lateral_speed
             ):
                 raw_dir = OVERTAKE_LEFT
+                reason = f"commit_L(xp={x_pred:+.2f})"
             elif x_pred >= cfg.overtake_lateral_threshold and (
                 x_screen >= cfg.overtake_min_offset or v_lat >= cfg.overtake_lateral_speed
             ):
                 raw_dir = OVERTAKE_RIGHT
+                reason = f"commit_R(xp={x_pred:+.2f})"
+            else:
+                reason = f"center(xp={x_pred:+.2f})"
 
+        # Debounce confirmation before firing a fresh overtake arrow (blocks 1-frame spikes)
         if raw_dir != OVERTAKE_NONE:
-            state.overtake_dir = raw_dir
-            state.overtake_hold_until = now + cfg.overtake_hold_time
-            return raw_dir
+            if state.overtake_dir == raw_dir or cfg.overtake_confirm_time <= 1e-4:
+                state.overtake_dir = raw_dir
+                state.overtake_pending_dir = raw_dir
+                state.overtake_hold_until = now + cfg.overtake_hold_time
+                return raw_dir, x_pred, reason
 
+            if state.overtake_pending_dir != raw_dir:
+                state.overtake_pending_dir = raw_dir
+                state.overtake_pending_since = now
+
+            elapsed_confirm = now - state.overtake_pending_since
+            if elapsed_confirm >= cfg.overtake_confirm_time:
+                state.overtake_dir = raw_dir
+                state.overtake_hold_until = now + cfg.overtake_hold_time
+                return raw_dir, x_pred, reason
+
+            # Keep previous latched arrow if still inside hold window, otherwise wait for debounce
+            if state.overtake_dir != OVERTAKE_NONE and now < state.overtake_hold_until:
+                return state.overtake_dir, x_pred, f"hold({state.overtake_hold_until - now:.2f}s)"
+            return OVERTAKE_NONE, x_pred, f"debounce({elapsed_confirm:.2f}/{cfg.overtake_confirm_time:.2f}s)"
+
+        state.overtake_pending_dir = OVERTAKE_NONE
         if state.overtake_dir != OVERTAKE_NONE and now < state.overtake_hold_until:
-            return state.overtake_dir
+            return state.overtake_dir, x_pred, f"hold({state.overtake_hold_until - now:.2f}s)"
 
         state.overtake_dir = OVERTAKE_NONE
-        return OVERTAKE_NONE
+        return OVERTAKE_NONE, x_pred, reason
 
 
 def _deconflict_screen_positions(targets_by_priority: list[TrackedTarget]) -> None:
@@ -1083,4 +1417,6 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
         primary_overtake_dir=primary_dir,
         primary_overtake_class=primary_cls,
         primary_overtake_faster=primary_faster,
+        debug_targets=tuple(targets),
+        player_yaw_rate=0.0,
     )

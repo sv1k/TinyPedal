@@ -24,12 +24,17 @@ from tinypedal.process.rear_radar import (
     THREAT_CAUTION,
     THREAT_CRITICAL,
     THREAT_SAFE,
+    CockpitMotionCompensator,
+    MotionCompensationConfig,
+    MotionCompensationState,
     RearCameraParams,
     RearRadarConfig,
     RearRadarTracker,
     VehicleSample,
+    apply_motion_to_quad,
     compute_monitor_aspect,
     compute_quad_homography,
+    extract_pitch_roll,
     generate_demo_frame,
     is_convex_quad,
     is_faster_vehicle_class,
@@ -62,6 +67,8 @@ def _make_vehicle(
     lap_dist: float = 1000.0,
     est_laptime: float = 120.0,
     has_local_vel: bool = True,
+    local_rot: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    local_accel: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> VehicleSample:
     ori = make_orientation_matrix_ypr(yaw, pitch, roll)
     speed = math.hypot(*local_vel)
@@ -79,6 +86,8 @@ def _make_vehicle(
         lap_distance=lap_dist,
         estimated_laptime=est_laptime,
         has_local_vel=has_local_vel,
+        local_rot=local_rot,
+        local_accel=local_accel,
     )
 
 
@@ -220,7 +229,7 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         self.assertEqual(frame3.targets[0].threat_level, THREAT_SAFE)
 
     def test_overtake_left_and_right_dive_bomb_arrows(self):
-        cfg = RearRadarConfig(velocity_smoothing_tau=0.0)
+        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.12)
         tracker = RearRadarTracker(cfg)
         plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=5.0)
 
@@ -234,12 +243,19 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
             est_laptime=100.0,
             t=5.0,
         )
-        frame_l = tracker.update(plr, [opp_left], self.cam, now_time=5.0)
+        # First tick enters debounce (blocks single-frame spikes)
+        frame_deb = tracker.update(plr, [opp_left], self.cam, now_time=5.0)
+        self.assertEqual(frame_deb.primary_overtake_dir, OVERTAKE_NONE)
+        self.assertIn("debounce", frame_deb.targets[0].overtake_reason)
+
+        # After 0.15s sustained lateral commit -> fires OVERTAKE_LEFT
+        frame_l = tracker.update(plr, [opp_left], self.cam, now_time=5.15)
         self.assertEqual(frame_l.primary_overtake_dir, OVERTAKE_LEFT)
         self.assertTrue(frame_l.targets[0].is_faster_class)
 
-        # Separate tracker: Hypercar committing to player's RIGHT (-X=-1.4, vx_left=-1.2)
-        tracker_r = RearRadarTracker(cfg)
+        # Separate tracker with zero debounce: Hypercar committing to player's RIGHT (-X=-1.4, vx_left=-1.2)
+        cfg_instant = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0)
+        tracker_r = RearRadarTracker(cfg_instant)
         opp_right = _make_vehicle(
             slot_id=3,
             driver="HyperRight",
@@ -253,7 +269,7 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         self.assertEqual(frame_r.primary_overtake_dir, OVERTAKE_RIGHT)
 
         # Dead-center slipstream -> critical chevron, NO horizontal overtake arrow
-        tracker_c = RearRadarTracker(cfg)
+        tracker_c = RearRadarTracker(cfg_instant)
         opp_center = _make_vehicle(
             slot_id=4,
             driver="Center",
@@ -264,6 +280,61 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         frame_c = tracker_c.update(plr, [opp_center], self.cam, now_time=5.0)
         self.assertEqual(frame_c.targets[0].threat_level, THREAT_CRITICAL)
         self.assertEqual(frame_c.primary_overtake_dir, OVERTAKE_NONE)
+
+    def test_matched_speed_straight_staggered_never_triggers_false_overtake(self):
+        """Regression: car 8m behind at same speed staggered 1.2m left must NOT trigger dive arrow."""
+        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0)
+        tracker = RearRadarTracker(cfg)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -70.0), t=10.0)
+        opp = _make_vehicle(
+            slot_id=1,
+            driver="SameSpeed",
+            pos=(1.2, 0.0, 12.0),  # 8.0m bumper-to-cam, staggered 1.2m left
+            local_vel=(0.0, 0.0, -70.0),  # exact same speed -> v_close == 0
+            t=10.0,
+        )
+        frame = tracker.update(plr, [opp], self.cam, now_time=10.0)
+        self.assertEqual(len(frame.targets), 1)
+        t0 = frame.targets[0]
+        # Close proximity shows Yellow caution, NOT Critical Red or Overtake Arrow
+        self.assertEqual(t0.threat_level, THREAT_CAUTION)
+        self.assertEqual(t0.overtake_dir, OVERTAKE_NONE)
+        self.assertEqual(frame.primary_overtake_dir, OVERTAKE_NONE)
+        self.assertIn("vc<", t0.overtake_reason)
+
+    def test_coriolis_cancels_curved_sweeper_phantom_lateral_velocity(self):
+        """Two cars following the exact same turn radius R at 70 m/s have zero apparent lateral velocity."""
+        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0)
+        tracker = RearRadarTracker(cfg)
+        speed = 70.0
+        radius = 350.0
+        omega_y = speed / radius  # +0.2 rad/s right turn
+        z_behind = 20.0
+        # Player at origin moving along -Z with yaw rate +omega_y
+        plr = _make_vehicle(
+            slot_id=0,
+            is_player=True,
+            pos=(0.0, 0.0, 0.0),
+            local_vel=(0.0, 0.0, -speed),
+            local_rot=(0.0, omega_y, 0.0),
+            t=10.0,
+        )
+        # Opponent 20m behind on same circular arc: heading is rotated by -z/R so world V_x ≈ +omega_y * z
+        arc_angle = z_behind / radius
+        opp = _make_vehicle(
+            slot_id=1,
+            driver="Follower",
+            pos=(0.0, 0.0, z_behind + 4.0),  # 20m bumper-to-cam
+            yaw=-arc_angle,
+            local_vel=(0.0, 0.0, -speed),
+            t=10.0,
+        )
+        frame = tracker.update(plr, [opp], self.cam, now_time=10.0)
+        t0 = frame.targets[0]
+        # Raw velocity has huge ~4 m/s phantom lateral velocity, but Coriolis-corrected is near 0!
+        self.assertGreater(abs(t0.raw_lateral_speed), 3.0)
+        self.assertLess(abs(t0.corr_lateral_speed), 0.35)
+        self.assertEqual(t0.overtake_dir, OVERTAKE_NONE)
 
     def test_blind_spot_overlap_zero_dead_zone(self):
         tracker = RearRadarTracker(self.cfg)
@@ -362,6 +433,56 @@ class TestRearRadarProfilesAndConfig(unittest.TestCase):
         p2 = new_rear_radar_profile()
         p1["quad"][0][0] = 0.123
         self.assertEqual(p2["quad"][0][0], DEFAULT_QUAD[0][0])
+
+
+class TestCockpitMotionCompensator(unittest.TestCase):
+    """Verify LMU Stabilise Horizon pitch/roll tracking, hill settling, and off-center quad rotation."""
+
+    def test_extract_pitch_roll_accuracy(self):
+        pitch_in = math.radians(-4.5)
+        roll_in = math.radians(3.2)
+        m = make_orientation_matrix_ypr(math.radians(42.0), pitch_in, roll_in)
+        pitch_out, roll_out = extract_pitch_roll(m)
+        self.assertAlmostEqual(pitch_out, pitch_in, places=7)
+        self.assertAlmostEqual(roll_out, roll_in, places=7)
+
+    def test_horizon_lock_responds_to_braking_pitch_and_settles_on_hill(self):
+        cfg = MotionCompensationConfig(
+            enabled=True,
+            cockpit_vfov=50.0,
+            horizon_pitch_gain=0.25,
+            horizon_roll_gain=0.25,
+            horizon_filter_time=0.40,
+            max_shift_px=35.0,
+        )
+        comp = CockpitMotionCompensator(cfg)
+        # Initialize level at t=0
+        st0 = comp.update(IDENTITY_MAT3, (0.0, 0.0, 0.0), 1080.0, now_time=0.0)
+        self.assertEqual(st0.dy_px, 0.0)
+
+        # Sudden nose-down pitch (-3 deg) + roll (+2 deg) on braking/kerb -> dashboard drops (+dy)
+        m_brake = make_orientation_matrix_ypr(0.0, math.radians(-3.0), math.radians(2.0))
+        st_brake = comp.update(m_brake, (0.0, 0.0, 20.0), 1080.0, now_time=0.02)
+        self.assertGreater(st_brake.dy_px, 2.0)
+        self.assertLess(st_brake.roll_deg, -0.2)
+
+        # Hold sustained +8 deg uphill slope for several seconds -> high-pass delta decays back near 0
+        m_hill = make_orientation_matrix_ypr(0.0, math.radians(8.0), 0.0)
+        t = 0.04
+        st_hill = st_brake
+        for _ in range(150):
+            t += 0.02
+            st_hill = comp.update(m_hill, (0.0, 0.0, 0.0), 1080.0, now_time=t)
+        self.assertLess(abs(st_hill.dy_px), 0.5)
+
+    def test_apply_motion_rotates_off_center_monitor_around_screen_center(self):
+        # Right-side cockpit monitor offset to the right of screen center (960, 540)
+        quad = [(1200.0, 680.0), (1560.0, 680.0), (1560.0, 880.0), (1200.0, 880.0)]
+        motion = MotionCompensationState(dx_px=0.0, dy_px=5.0, roll_deg=2.0, zoom_scale=1.0)
+        moved = apply_motion_to_quad(quad, motion, screen_center=(960.0, 540.0))
+        # Positive clockwise roll moves a right-side screen DOWN (+y) in addition to +5px dy
+        self.assertGreater(moved[0][1], quad[0][1] + 5.0)
+        self.assertGreater(moved[1][1], moved[0][1])  # right edge dropped further than left edge
 
 
 if __name__ == "__main__":
