@@ -35,6 +35,7 @@ from .driver_stats_viewer import DriverStatsViewer
 from .fuel_calculator import FuelCalculator
 from .heatmap_editor import HeatmapEditor
 from .log_info import LogInfo
+from .rear_radar_editor import RearRadarProfileEditor
 from .track_info_editor import TrackInfoEditor
 from .track_map_viewer import TrackMapViewer
 from .track_notes_editor import TrackNotesEditor
@@ -585,6 +586,9 @@ class ToolsMenu(QMenu):
         editor_classes = self.addAction("Vehicle Class Editor")
         editor_classes.triggered.connect(self.open_editor_classes)
 
+        editor_rearradar = self.addAction("Rear Radar Profile Editor")
+        editor_rearradar.triggered.connect(self.open_editor_rearradar)
+
         editor_trackinfo = self.addAction("Track Info Editor")
         editor_trackinfo.triggered.connect(self.open_editor_trackinfo)
 
@@ -634,6 +638,11 @@ class ToolsMenu(QMenu):
     def open_editor_classes(self):
         """Edit classes preset"""
         _dialog = VehicleClassEditor(self._parent)
+        _dialog.show()
+
+    def open_editor_rearradar(self):
+        """Edit rear radar car profiles"""
+        _dialog = RearRadarProfileEditor(self._parent)
         _dialog.show()
 
     def open_editor_trackinfo(self):

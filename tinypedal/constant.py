@@ -133,6 +133,7 @@ class CONFIG:
     TYPE_CLASSES = "classes"
     TYPE_COMPOUNDS = "compounds"
     TYPE_HEATMAP = "heatmap"
+    TYPE_REAR_RADAR = "rear_radar_profiles"
     TYPE_TRACKS = "tracks"
 
 

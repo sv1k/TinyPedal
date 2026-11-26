@@ -22,7 +22,7 @@ ACC API data reader
 
 from __future__ import annotations
 
-from ..calculation import atan2, ceil, dist, min_nonzero
+from ..calculation import atan2, ceil, cos, dist, min_nonzero, sin
 from ..constant import DATA
 from ..formatter import strip_invalid_char
 from ..validator import bytes_decoder
@@ -1018,6 +1018,19 @@ class Vehicle(_reader.Vehicle, DataAdapter):
         if self.shmm.accVehicleSpeed(index) < 3:  # only for stationary yaw
             return rmnan(-self.udp_carinfo(index).yaw)  # low update rate data
         return rmnan(self.shmm.accVehicleYaw(index))  # high precision only while moving
+
+    def orientation_matrix(
+        self, index: int | None = None
+    ) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+        """3x3 local-to-world orientation matrix rows (local +X=left, +Y=up, +Z=rear)"""
+        yaw = self.orientation_yaw(index)
+        cos_y = cos(yaw)
+        sin_y = sin(yaw)
+        return (
+            (cos_y, 0.0, -sin_y),
+            (0.0, 1.0, 0.0),
+            (-sin_y, 0.0, -cos_y),
+        )
 
     def position_xyz(self, index: int | None = None) -> tuple[float, float, float]:
         """Raw x,y,z position (meters)"""

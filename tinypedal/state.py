@@ -80,6 +80,7 @@ class OverlaySignal(QObject):
     locked: SignalInstance = qt_signal(bool)
     paused: SignalInstance = qt_signal(bool)
     iconify: SignalInstance = qt_signal(bool)
+    rear_radar_calibrate: SignalInstance = qt_signal(bool)
     __slots__ = ()
 
 

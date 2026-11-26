@@ -264,6 +264,13 @@ class Configuration:
             validator=StyleValidator.tracks,
             max_attempts=loading_attempts,
         )
+        self.user.rear_radar_profiles = load_style_json_file(
+            filename=self.filename.rear_radar_profiles,
+            filepath=self.path.settings,
+            dict_def=self.default.rear_radar_profiles,
+            validator=StyleValidator.rear_radar_profiles,
+            max_attempts=loading_attempts,
+        )
 
     def preset_files(self, by_date: bool = True, reverse: bool = True) -> list[str]:
         """Get user preset JSON filename list

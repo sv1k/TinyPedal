@@ -120,6 +120,13 @@ class StyleValidator:
         return _validate_style(dict_user, TRACKS_DEFAULT, TRACKINFO_DEFAULT)
 
     @staticmethod
+    def rear_radar_profiles(dict_user: dict[str, dict]) -> bool:
+        """Rear radar per-car profiles validator"""
+        from .default_rear_radar import validate_rear_radar_profiles
+
+        return validate_rear_radar_profiles(dict_user)
+
+    @staticmethod
     def filelock(dict_user: dict[str, dict]) -> bool:
         """File lock validator"""
         from .default_filelock import FILELOCK_DEFAULT, FILELOCKINFO_DEFAULT

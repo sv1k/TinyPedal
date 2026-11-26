@@ -81,6 +81,7 @@ CFG_FONT_WEIGHT = "font_weight"
 CFG_TARGET_LAPTIME = "target_laptime"
 CFG_TEXT_ALIGNMENT = "text_alignment"
 CFG_MULTIMEDIA_PLUGIN = "multimedia_plugin"
+CFG_REAR_RADAR_COLOR_MODE = "rear_radar_color_mode"
 CFG_STATS_CLASSIFICATION = "vehicle_classification"
 CFG_WINDOW_COLOR_THEME = "window_color_theme"
 
@@ -177,6 +178,7 @@ CFG_INVALID_FILENAME = (
     "^compounds$|"
     "^config$|"
     "^heatmap$|"
+    "^rear_radar_profiles$|"
     "^shortcuts$|"
     "^tracks$|"
     # Partial match
@@ -199,9 +201,11 @@ ABBR_PATTERN = "|".join(
         "dpi",
         "drs",
         "ffb",
+        "fov",
         "lmu",
         "rpm",
         "rf2",
+        "ttc",
         "udp",
         "url",
     )
@@ -229,6 +233,11 @@ CHOICE_COMMON = MappingProxyType({
     CFG_TARGET_LAPTIME: ("Theoretical", "Personal"),
     CFG_TEXT_ALIGNMENT: ("Left", "Center", "Right"),
     CFG_MULTIMEDIA_PLUGIN: ("WMF", "DirectShow"),
+    CFG_REAR_RADAR_COLOR_MODE: (
+        "Threat + Class Badge",
+        "Threat Only",
+        "Class Fill + Threat Border",
+    ),
     CFG_STATS_CLASSIFICATION: ("Class - Brand", "Class", "Vehicle"),
     CFG_WINDOW_COLOR_THEME: ("Light", "Dark"),
 })

@@ -994,6 +994,18 @@ class Vehicle(_reader.Vehicle, DataAdapter):
         ori = self.shmm.rf2TeleVeh(index).mOri[2]
         return rmnan(atan2(ori.x, ori.z))
 
+    def orientation_matrix(
+        self, index: int | None = None
+    ) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+        """3x3 local-to-world orientation matrix rows (local +X=left, +Y=up, +Z=rear)"""
+        ori = self.shmm.rf2TeleVeh(index).mOri
+        o0, o1, o2 = ori[0], ori[1], ori[2]
+        return (
+            (rmnan(o0.x), rmnan(o0.y), rmnan(o0.z)),
+            (rmnan(o1.x), rmnan(o1.y), rmnan(o1.z)),
+            (rmnan(o2.x), rmnan(o2.y), rmnan(o2.z)),
+        )
+
     def position_xyz(self, index: int | None = None) -> tuple[float, float, float]:
         """Raw x,y,z position (meters)"""
         pos = self.shmm.rf2TeleVeh(index).mPos

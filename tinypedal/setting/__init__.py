@@ -46,6 +46,7 @@ class FileName:
     classes: str = f"classes{FILE.EXT_JSON}"
     compounds: str = f"compounds{FILE.EXT_JSON}"
     heatmap: str = f"heatmap{FILE.EXT_JSON}"
+    rear_radar_profiles: str = f"rear_radar_profiles{FILE.EXT_JSON}"
     tracks: str = f"tracks{FILE.EXT_JSON}"
 
 
@@ -96,6 +97,7 @@ class FileSetting:
     classes: dict = DATA.EMPTY_DICT
     compounds: dict = DATA.EMPTY_DICT
     heatmap: dict = DATA.EMPTY_DICT
+    rear_radar_profiles: dict = DATA.EMPTY_DICT
     tracks: dict = DATA.EMPTY_DICT
 
     def set_default(self):
@@ -111,6 +113,7 @@ class FileSetting:
         from .default_global import GLOBAL_DEFAULT
         from .default_heatmap import HEATMAP_DEFAULT
         from .default_module import MODULE_DEFAULT
+        from .default_rear_radar import REAR_RADAR_PROFILES_DEFAULT
         from .default_shortcuts import (
             SHORTCUTS_GENERAL,
             SHORTCUTS_MODULE,
@@ -129,4 +132,5 @@ class FileSetting:
         self.classes = MappingProxyType(CLASSES_DEFAULT)
         self.compounds = MappingProxyType(COMPOUNDS_DEFAULT)
         self.heatmap = MappingProxyType(HEATMAP_DEFAULT)
+        self.rear_radar_profiles = MappingProxyType(REAR_RADAR_PROFILES_DEFAULT)
         self.tracks = MappingProxyType(TRACKS_DEFAULT)

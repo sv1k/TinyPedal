@@ -1,0 +1,368 @@
+"""
+Unit tests for Bosch CAS-M rear-view monitor radar math, 3D kinematics,
+homography projection, threat state machine, hysteresis, blind-spot handoff,
+hairpin ghost rejection, and profile validation.
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+import unittest
+
+sys.path.append(".")
+sys.path.append("thirdparty")
+
+from tinypedal.process.rear_radar import (
+    BLIND_CRITICAL,
+    BLIND_NEARBY,
+    BLIND_NONE,
+    IDENTITY_MAT3,
+    OVERTAKE_LEFT,
+    OVERTAKE_NONE,
+    OVERTAKE_RIGHT,
+    THREAT_CAUTION,
+    THREAT_CRITICAL,
+    THREAT_SAFE,
+    RearCameraParams,
+    RearRadarConfig,
+    RearRadarTracker,
+    VehicleSample,
+    compute_monitor_aspect,
+    compute_quad_homography,
+    generate_demo_frame,
+    is_convex_quad,
+    is_faster_vehicle_class,
+    local_to_camera_frame,
+    make_orientation_matrix_ypr,
+    mat3_mul_vec,
+    mat3_t_mul_vec,
+    project_to_monitor,
+)
+from tinypedal.setting.default_rear_radar import (
+    DEFAULT_QUAD,
+    new_rear_radar_profile,
+    validate_rear_radar_profiles,
+)
+from tinypedal.setting.default_widget import WIDGET_DEFAULT
+
+
+def _make_vehicle(
+    slot_id: int = 0,
+    driver: str = "Driver",
+    veh_class: str = "GT3",
+    is_player: bool = False,
+    in_pit: int = 0,
+    t: float = 10.0,
+    pos: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    yaw: float = 0.0,
+    pitch: float = 0.0,
+    roll: float = 0.0,
+    local_vel: tuple[float, float, float] = (0.0, 0.0, -50.0),
+    lap_dist: float = 1000.0,
+    est_laptime: float = 120.0,
+    has_local_vel: bool = True,
+) -> VehicleSample:
+    ori = make_orientation_matrix_ypr(yaw, pitch, roll)
+    speed = math.hypot(*local_vel)
+    return VehicleSample(
+        slot_id=slot_id,
+        driver_name=driver,
+        vehicle_class=veh_class,
+        is_player=is_player,
+        in_pit=in_pit,
+        elapsed_time=t,
+        pos_xyz=pos,
+        ori_matrix=ori,
+        local_vel=local_vel,
+        speed=speed,
+        lap_distance=lap_dist,
+        estimated_laptime=est_laptime,
+        has_local_vel=has_local_vel,
+    )
+
+
+class TestRearRadar3DMathAndHomography(unittest.TestCase):
+    """Verify 3D orientation transforms, camera projection, and exact quad homography."""
+
+    def test_orientation_matrix_four_cardinal_headings(self):
+        # Local +X = left, +Y = up, +Z = rear (-Z = forward).
+        for yaw_deg in (0.0, 90.0, 180.0, -90.0, 37.5):
+            m = make_orientation_matrix_ypr(math.radians(yaw_deg))
+            # Opponent 20m directly behind and 3m to the player's left in player local space
+            v_local = (3.0, 0.5, 20.0)
+            v_world = mat3_mul_vec(m, v_local)
+            recovered = mat3_t_mul_vec(m, v_world)
+            for a, b in zip(v_local, recovered):
+                self.assertAlmostEqual(a, b, places=9)
+
+    def test_mirror_flip_left_maps_to_left_of_monitor(self):
+        cam = RearCameraParams(cam_hfov=70.0, cam_pitch=0.0, mirror_horizontal=True)
+        # Car 4m to player's LEFT (+X_left = +4) at 20m behind (+Z_rear = +20)
+        x_cam, y_cam, z_cam = local_to_camera_frame(4.0, 0.0, 20.0, cam)
+        self.assertLess(x_cam, 0.0)
+        u, v, in_fov = project_to_monitor(x_cam, y_cam, z_cam, cam)
+        self.assertTrue(in_fov)
+        self.assertLess(u, 0.5)
+        self.assertAlmostEqual(v, 0.5, places=6)
+
+        # Car 4m to player's RIGHT (-X_left = -4) maps to RIGHT side (u > 0.5)
+        x_cam_r, y_cam_r, z_cam_r = local_to_camera_frame(-4.0, 0.0, 20.0, cam)
+        u_r, _, _ = project_to_monitor(x_cam_r, y_cam_r, z_cam_r, cam)
+        self.assertGreater(u_r, 0.5)
+        self.assertAlmostEqual(u + u_r, 1.0, places=6)
+
+    def test_elevation_and_pitch_affect_vertical_projection(self):
+        cam = RearCameraParams(cam_hfov=70.0, cam_pitch=0.0, mirror_horizontal=True)
+        # Car higher up on a crest (+3m vertical at 20m behind) appears HIGHER (smaller v)
+        x_hi, y_hi, z_hi = local_to_camera_frame(0.0, 3.0, 20.0, cam)
+        _, v_hi, _ = project_to_monitor(x_hi, y_hi, z_hi, cam)
+        # Car lower down in a valley (-3m vertical at 20m behind) appears LOWER (larger v)
+        x_lo, y_lo, z_lo = local_to_camera_frame(0.0, -3.0, 20.0, cam)
+        _, v_lo, _ = project_to_monitor(x_lo, y_lo, z_lo, cam)
+        self.assertLess(v_hi, 0.5)
+        self.assertGreater(v_lo, 0.5)
+
+        # Tilting camera DOWN (-5 deg) moves a level car UP in frame (smaller v)
+        cam_down = RearCameraParams(cam_hfov=70.0, cam_pitch=-5.0, mirror_horizontal=True)
+        xc, yc, zc = local_to_camera_frame(0.0, 0.0, 20.0, cam_down)
+        _, v_down, _ = project_to_monitor(xc, yc, zc, cam_down)
+        self.assertLess(v_down, 0.5)
+
+    def test_closed_form_homography_trapezoid_exact_corners(self):
+        # Angled cockpit monitor trapezoid (like Corvette/Ferrari tilted dash screen)
+        quad = (
+            (1210.0, 740.0),  # TL
+            (1660.0, 765.0),  # TR
+            (1690.0, 995.0),  # BR
+            (1195.0, 960.0),  # BL
+        )
+        self.assertTrue(is_convex_quad(quad))
+        H = compute_quad_homography(quad)
+        self.assertIsNotNone(H)
+        assert H is not None
+
+        for (u, v), (ex, ey) in zip(((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)), quad):
+            mx, my = H.map_point(u, v)
+            self.assertAlmostEqual(mx, ex, places=7)
+            self.assertAlmostEqual(my, ey, places=7)
+
+        # Center point (0.5, 0.5) must lie strictly inside bounding box
+        cx, cy = H.map_point(0.5, 0.5)
+        self.assertTrue(1210.0 < cx < 1660.0)
+        self.assertTrue(765.0 < cy < 960.0)
+
+        # Non-convex bowtie quad must be rejected by is_convex_quad
+        bowtie = ((0.0, 0.0), (100.0, 100.0), (100.0, 0.0), (0.0, 100.0))
+        self.assertFalse(is_convex_quad(bowtie))
+
+        aspect = compute_monitor_aspect(quad)
+        self.assertTrue(1.5 < aspect < 2.5)
+
+
+class TestRearRadarTrackerStateMachine(unittest.TestCase):
+    """Verify CAS-M threat levels, overtake arrows, hysteresis, blind-spot, and filtering."""
+
+    def setUp(self) -> None:
+        self.cfg = RearRadarConfig()
+        self.cam = RearCameraParams(
+            cam_hfov=70.0,
+            cam_pitch=0.0,
+            cam_offset_x=0.0,
+            cam_offset_y=1.0,
+            cam_offset_z=2.0,
+            target_height_offset=0.6,
+            opponent_half_length=2.0,
+        )
+
+    def test_front_bumper_distance_and_safe_caution_critical_progression(self):
+        tracker = RearRadarTracker(self.cfg)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
+
+        # Opponent CG at z=+44m -> camera is at +2m, opp front bumper at +42m -> distance = 40.0m
+        # Same speed -> not closing -> THREAT_SAFE (Green)
+        opp_safe = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 44.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
+        frame = tracker.update(plr, [opp_safe], self.cam, now_time=10.0)
+        self.assertEqual(len(frame.targets), 1)
+        t0 = frame.targets[0]
+        self.assertAlmostEqual(t0.distance, 40.0, places=3)
+        self.assertEqual(t0.threat_level, THREAT_SAFE)
+        self.assertFalse(math.isfinite(t0.ttc))
+
+        # Closing at +15 m/s from 40m -> TTC = 2.67s <= 3.5s -> THREAT_CAUTION (Yellow)
+        opp_caut = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 44.0), local_vel=(0.0, 0.0, -65.0), t=10.5)
+        frame = tracker.update(plr, [opp_caut], self.cam, now_time=10.5)
+        self.assertEqual(frame.targets[0].threat_level, THREAT_CAUTION)
+
+        # Closing rapidly at +20 m/s from 18m -> TTC = 0.9s <= 1.5s -> THREAT_CRITICAL (Red)
+        opp_crit = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 22.0), local_vel=(0.0, 0.0, -70.0), t=11.0)
+        frame = tracker.update(plr, [opp_crit], self.cam, now_time=11.0)
+        self.assertEqual(frame.targets[0].threat_level, THREAT_CRITICAL)
+
+    def test_hysteresis_prevents_flicker_on_deescalation(self):
+        cfg = RearRadarConfig(hysteresis_hold_time=0.40, velocity_smoothing_tau=0.0)
+        tracker = RearRadarTracker(cfg)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=1.0)
+
+        # Escalate to CRITICAL immediately at t=1.0
+        opp_crit = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 12.0), local_vel=(0.0, 0.0, -65.0), t=1.0)
+        frame1 = tracker.update(plr, [opp_crit], self.cam, now_time=1.0)
+        self.assertEqual(frame1.targets[0].threat_level, THREAT_CRITICAL)
+
+        # At t=1.2 (within 0.4s hold), opponent backs off to 45m same speed -> still held CRITICAL
+        opp_far = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 25.0), local_vel=(0.0, 0.0, -50.0), t=1.2)
+        frame2 = tracker.update(plr, [opp_far], self.cam, now_time=1.2)
+        self.assertEqual(frame2.targets[0].threat_level, THREAT_CRITICAL)
+
+        # At t=1.6 (after hold expires and well outside margin), cleanly drops to SAFE
+        opp_far2 = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 35.0), local_vel=(0.0, 0.0, -50.0), t=1.6)
+        frame3 = tracker.update(plr, [opp_far2], self.cam, now_time=1.6)
+        self.assertEqual(frame3.targets[0].threat_level, THREAT_SAFE)
+
+    def test_overtake_left_and_right_dive_bomb_arrows(self):
+        cfg = RearRadarConfig(velocity_smoothing_tau=0.0)
+        tracker = RearRadarTracker(cfg)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=5.0)
+
+        # Hypercar 16m behind (CG z=20), 1.2m to player's LEFT (+X=1.2) moving further LEFT (vx_left=+1.5)
+        opp_left = _make_vehicle(
+            slot_id=2,
+            driver="HyperLeft",
+            veh_class="Hypercar",
+            pos=(1.2, 0.0, 20.0),
+            local_vel=(1.5, 0.0, -70.0),
+            est_laptime=100.0,
+            t=5.0,
+        )
+        frame_l = tracker.update(plr, [opp_left], self.cam, now_time=5.0)
+        self.assertEqual(frame_l.primary_overtake_dir, OVERTAKE_LEFT)
+        self.assertTrue(frame_l.targets[0].is_faster_class)
+
+        # Separate tracker: Hypercar committing to player's RIGHT (-X=-1.4, vx_left=-1.2)
+        tracker_r = RearRadarTracker(cfg)
+        opp_right = _make_vehicle(
+            slot_id=3,
+            driver="HyperRight",
+            veh_class="Hypercar",
+            pos=(-1.4, 0.0, 20.0),
+            local_vel=(-1.2, 0.0, -70.0),
+            est_laptime=100.0,
+            t=5.0,
+        )
+        frame_r = tracker_r.update(plr, [opp_right], self.cam, now_time=5.0)
+        self.assertEqual(frame_r.primary_overtake_dir, OVERTAKE_RIGHT)
+
+        # Dead-center slipstream -> critical chevron, NO horizontal overtake arrow
+        tracker_c = RearRadarTracker(cfg)
+        opp_center = _make_vehicle(
+            slot_id=4,
+            driver="Center",
+            pos=(0.0, 0.0, 14.0),
+            local_vel=(0.0, 0.0, -70.0),
+            t=5.0,
+        )
+        frame_c = tracker_c.update(plr, [opp_center], self.cam, now_time=5.0)
+        self.assertEqual(frame_c.targets[0].threat_level, THREAT_CRITICAL)
+        self.assertEqual(frame_c.primary_overtake_dir, OVERTAKE_NONE)
+
+    def test_blind_spot_overlap_zero_dead_zone(self):
+        tracker = RearRadarTracker(self.cfg)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=10.0)
+        # Car directly alongside on player's LEFT (+X=2.1m, z=0.0m -> invisible to rear cam!)
+        opp_side_left = _make_vehicle(slot_id=5, driver="SideLeft", pos=(2.1, 0.0, 0.0), t=10.0)
+        # Car alongside on player's RIGHT (-X=-3.5m -> nearby amber blind spot)
+        opp_side_right = _make_vehicle(slot_id=6, driver="SideRight", pos=(-3.5, 0.0, -1.0), t=10.0)
+
+        frame = tracker.update(plr, [opp_side_left, opp_side_right], self.cam, now_time=10.0)
+        self.assertEqual(frame.blind_spot.left_level, BLIND_CRITICAL)
+        self.assertEqual(frame.blind_spot.right_level, BLIND_NEARBY)
+
+    def test_hairpin_ghost_and_pit_garage_filtering(self):
+        tracker = RearRadarTracker(self.cfg)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), lap_dist=1000.0, t=10.0)
+
+        # Car 25m behind in 3D space, but 350m away along track (parallel hairpin road!)
+        opp_hairpin = _make_vehicle(slot_id=7, driver="HairpinGhost", pos=(0.0, 0.0, 29.0), lap_dist=1350.0, t=10.0)
+        # Car in garage (in_pit=2)
+        opp_garage = _make_vehicle(slot_id=8, driver="GarageCar", in_pit=2, pos=(0.0, 0.0, 20.0), lap_dist=980.0, t=10.0)
+        # Car in pit lane (in_pit=1) while player is on track (in_pit=0)
+        opp_pitlane = _make_vehicle(slot_id=9, driver="PitCar", in_pit=1, pos=(0.0, 0.0, 20.0), lap_dist=980.0, t=10.0)
+        # Genuine car behind on track
+        opp_real = _make_vehicle(slot_id=10, driver="RealCar", in_pit=0, pos=(0.0, 0.0, 24.0), lap_dist=976.0, t=10.0)
+
+        frame = tracker.update(
+            plr, [opp_hairpin, opp_garage, opp_pitlane, opp_real], self.cam, track_length=5000.0, now_time=10.0
+        )
+        self.assertEqual([t.slot_id for t in frame.targets], [10])
+
+    def test_multi_car_priority_cap_z_order_and_deconfliction(self):
+        cfg = RearRadarConfig(max_tracked_vehicles=3, velocity_smoothing_tau=0.0)
+        tracker = RearRadarTracker(cfg)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
+
+        opps = [
+            _make_vehicle(slot_id=11, driver="Far1", pos=(-2.0, 0.0, 68.0), local_vel=(0.0, 0.0, -50.0), t=10.0),
+            _make_vehicle(slot_id=12, driver="Mid2", pos=(0.1, 0.0, 32.0), local_vel=(0.0, 0.0, -58.0), t=10.0),
+            _make_vehicle(slot_id=13, driver="Urgent", veh_class="Hypercar", pos=(0.0, 0.0, 18.0), local_vel=(0.0, 0.0, -72.0), est_laptime=100.0, t=10.0),
+            _make_vehicle(slot_id=14, driver="Far4", pos=(3.0, 0.0, 74.0), local_vel=(0.0, 0.0, -50.0), t=10.0),
+        ]
+        frame = tracker.update(plr, opps, self.cam, now_time=10.0)
+        self.assertEqual(len(frame.targets), 3)
+        # Painter's order: highest urgency (#0) MUST be LAST so it renders on top
+        self.assertEqual(frame.targets[-1].slot_id, 13)
+        self.assertEqual(frame.targets[-1].rank, 0)
+        # Mid2 is nearly aligned behind Urgent (u ~ 0.5) -> de-conflicted display_v nudged up
+        mid = next(t for t in frame.targets if t.slot_id == 12)
+        urgent = frame.targets[-1]
+        self.assertLess(mid.display_v, urgent.display_v)
+
+    def test_faster_class_detection_laptime_and_fallback(self):
+        self.assertTrue(is_faster_vehicle_class("Hypercar", 102.0, "GT3", 120.0))
+        self.assertFalse(is_faster_vehicle_class("GT3", 119.0, "GT3", 120.0))
+        # Out-lap fallback when both still report default 120s estimated laptime
+        self.assertTrue(is_faster_vehicle_class("LMP2", 120.0, "GT3", 120.0))
+        self.assertFalse(is_faster_vehicle_class("GT3", 120.0, "Hypercar", 120.0))
+
+    def test_demo_frame_generates_targets_and_blind_spot(self):
+        f_early = generate_demo_frame(2.0, self.cfg)
+        self.assertGreaterEqual(len(f_early.targets), 2)
+        f_overtake = generate_demo_frame(7.5, self.cfg)
+        self.assertEqual(f_overtake.primary_overtake_dir, OVERTAKE_LEFT)
+        f_blind = generate_demo_frame(9.2, self.cfg)
+        self.assertEqual(f_blind.blind_spot.left_level, BLIND_CRITICAL)
+
+
+class TestRearRadarProfilesAndConfig(unittest.TestCase):
+    """Verify profile validation, deep-copy safety, and tunable wcfg mapping."""
+
+    def test_profile_validator_repairs_corrupt_entries(self):
+        profiles = {
+            "Valid Car": new_rear_radar_profile(screen_name="DP-1"),
+            "Corrupt Quad": {"enabled": "yes", "quad": [[0.1, 0.2]], "cam_hfov": "bad"},
+            "Non Dict": "broken",
+        }
+        modified = validate_rear_radar_profiles(profiles)
+        self.assertTrue(modified)
+        self.assertEqual(len(profiles["Corrupt Quad"]["quad"]), 4)
+        self.assertIsInstance(profiles["Corrupt Quad"]["enabled"], bool)
+        self.assertIsInstance(profiles["Corrupt Quad"]["cam_hfov"], float)
+        self.assertIsInstance(profiles["Non Dict"], dict)
+        # Re-validating repaired dict must report no further modifications
+        self.assertFalse(validate_rear_radar_profiles(profiles))
+
+    def test_default_widget_config_maps_cleanly_to_radar_config(self):
+        wcfg = WIDGET_DEFAULT["rear_radar"]
+        rcfg = RearRadarConfig.from_wcfg(wcfg)
+        self.assertEqual(rcfg.max_detection_distance, wcfg["maximum_detection_distance"])
+        self.assertEqual(rcfg.caution_distance, wcfg["caution_distance_threshold"])
+        self.assertEqual(rcfg.critical_ttc, wcfg["critical_ttc_threshold"])
+        self.assertEqual(rcfg.max_tracked_vehicles, wcfg["maximum_tracked_vehicles"])
+        # Ensure new_rear_radar_profile does not alias DEFAULT_QUAD lists
+        p1 = new_rear_radar_profile()
+        p2 = new_rear_radar_profile()
+        p1["quad"][0][0] = 0.123
+        self.assertEqual(p2["quad"][0][0], DEFAULT_QUAD[0][0])
+
+
+if __name__ == "__main__":
+    unittest.main()

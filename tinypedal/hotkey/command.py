@@ -251,6 +251,16 @@ def hotkey_cycle_deltabest_source():
     cfg.save()
 
 
+def hotkey_rear_radar_calibrate():
+    """Command - toggle rear-view monitor radar calibration mode"""
+    if not cfg.user.setting["rear_radar"]["enable"]:
+        cfg.user.setting["rear_radar"]["enable"] = True
+        wctrl.start("rear_radar")
+        cfg.save()
+        app_signal.refresh.emit(True)
+    overlay_signal.rear_radar_calibrate.emit(True)
+
+
 @constantclass
 class COMMANDS:
     """Command list constants - 0 hotkey name, 1 hotkey function"""
@@ -272,6 +282,7 @@ class COMMANDS:
         ("spectate_previous_driver", hotkey_spectate_previous_driver),
         ("pace_notes_playback", hotkey_pace_notes_playback),
         ("cycle_deltabest_source", hotkey_cycle_deltabest_source),
+        ("rear_radar_calibrate", hotkey_rear_radar_calibrate),
         ("restart_application", hotkey_restart_application),
         ("quit_application", hotkey_quit_application),
     )
