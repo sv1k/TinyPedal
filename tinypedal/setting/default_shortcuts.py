@@ -77,6 +77,8 @@ SHORTCUTS_GENERAL = generate_shortcut_setting(
         "cycle_deltabest_source",
         "rear_radar_calibrate",
         "rear_radar_debug",
+        "rear_radar_record",
+        "rear_radar_mark",
         "restart_application",
         "quit_application",
     ),

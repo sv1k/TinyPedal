@@ -34,6 +34,7 @@ from __future__ import annotations
 from collections import deque
 import logging
 from math import ceil, isfinite, pi, sin
+import os
 from time import monotonic
 from typing import Any, Callable, Sequence, Tuple
 
@@ -101,6 +102,7 @@ from ..process.rear_radar import (
     project_to_monitor,
 )
 from ..setting.default_rear_radar import DEFAULT_QUAD, new_rear_radar_profile
+from ..userfile.rear_radar_log import RearRadarSessionRecorder, serialize_frame_record
 from ._base import Overlay, config_widget, disable_widget, reload_widget
 
 logger = logging.getLogger(__name__)
@@ -358,13 +360,18 @@ class RearRadarDebugWindow(QWidget):
     _ARROW_NAME = {OVERTAKE_NONE: "NONE", OVERTAKE_LEFT: "LEFT", OVERTAKE_RIGHT: "RGHT"}
     _BLIND_NAME = {BLIND_NONE: "-", BLIND_NEARBY: "NEAR", BLIND_CRITICAL: "CRIT"}
 
-    def __init__(self, on_close: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        on_close: Callable[[], None],
+        on_toggle_record: Callable[[], None],
+        on_mark: Callable[[], None],
+    ) -> None:
         super().__init__(None)
         self.setWindowTitle("Rear Radar — Live Diagnostics")
         self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         self.setWindowFlag(Qt.Tool, True)
         self.setAttribute(Qt.WA_DeleteOnClose, False)
-        self.resize(860, 400)
+        self.resize(880, 430)
 
         self._on_close = on_close
         self._frozen = False
@@ -379,6 +386,8 @@ class RearRadarDebugWindow(QWidget):
             "QPushButton { background-color: #272B36; border: 1px solid #404656; padding: 3px 9px; border-radius: 3px; }"
             "QPushButton:hover { background-color: #363C4B; }"
             "QPushButton:checked { background-color: #8A4B16; border-color: #D4842E; }"
+            "QPushButton#recBtnActive { background-color: #9A2222; border-color: #E04848; font-weight: bold; }"
+            "QPushButton#markBtn { background-color: #1F5B8C; border-color: #3A8AD0; font-weight: bold; }"
         )
 
         layout = QVBoxLayout(self)
@@ -394,13 +403,18 @@ class RearRadarDebugWindow(QWidget):
         self.lbl_motion.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(self.lbl_motion)
 
+        self.lbl_record = QLabel("Recorder: IDLE (use hotkey or button below)")
+        self.lbl_record.setStyleSheet("color: #9AA0B2;")
+        self.lbl_record.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(self.lbl_record)
+
         self.txt_targets = QPlainTextEdit()
         self.txt_targets.setReadOnly(True)
         self.txt_targets.setMaximumHeight(145)
         self.txt_targets.setLineWrapMode(QPlainTextEdit.NoWrap)
         layout.addWidget(self.txt_targets)
 
-        lbl_log_title = QLabel("Trigger Event Log (CRIT / OVERTAKE / BLIND_SPOT transitions):")
+        lbl_log_title = QLabel("Trigger Event Log (CRIT / OVERTAKE / BLIND_SPOT / MARK):")
         lbl_log_title.setStyleSheet("color: #E0B85A; font-weight: bold;")
         layout.addWidget(lbl_log_title)
 
@@ -410,6 +424,13 @@ class RearRadarDebugWindow(QWidget):
         layout.addWidget(self.txt_log)
 
         btn_row = QHBoxLayout()
+        self.btn_record = QPushButton("● Start Record")
+        self.btn_record.clicked.connect(on_toggle_record)
+
+        self.btn_mark = QPushButton("MARK + Crop PNG")
+        self.btn_mark.setObjectName("markBtn")
+        self.btn_mark.clicked.connect(on_mark)
+
         self.btn_freeze = QPushButton("Freeze View")
         self.btn_freeze.setCheckable(True)
         self.btn_freeze.toggled.connect(self._toggle_freeze)
@@ -423,12 +444,43 @@ class RearRadarDebugWindow(QWidget):
         btn_close = QPushButton("Hide")
         btn_close.clicked.connect(self._on_close)
 
+        btn_row.addWidget(self.btn_record)
+        btn_row.addWidget(self.btn_mark)
         btn_row.addWidget(self.btn_freeze)
         btn_row.addWidget(btn_copy)
         btn_row.addWidget(btn_clear)
         btn_row.addStretch(1)
         btn_row.addWidget(btn_close)
         layout.addLayout(btn_row)
+
+    def update_record_status(
+        self, recording: bool, frames: int, marks: int, dropped: int, session_dir: str
+    ) -> None:
+        if recording:
+            self.btn_record.setText("■ Stop Record")
+            self.btn_record.setObjectName("recBtnActive")
+            self.lbl_record.setStyleSheet("color: #FF6E6E; font-weight: bold;")
+            drop_txt = f" | dropped={dropped}" if dropped else ""
+            self.lbl_record.setText(
+                f"REC ●  frames={frames}  marks={marks}{drop_txt}  ->  {session_dir}"
+            )
+        else:
+            self.btn_record.setText("● Start Record")
+            self.btn_record.setObjectName("")
+            self.lbl_record.setStyleSheet("color: #9AA0B2;")
+            if session_dir:
+                self.lbl_record.setText(
+                    f"Recorder: SAVED ({frames} frames, {marks} marks) -> {session_dir}"
+                )
+            else:
+                self.lbl_record.setText("Recorder: IDLE (press Rear Radar Record or MARK hotkey)")
+        self.btn_record.style().unpolish(self.btn_record)
+        self.btn_record.style().polish(self.btn_record)
+
+    def append_custom_event(self, text: str) -> None:
+        self._event_log.appendleft(text)
+        if not self._frozen and self.isVisible():
+            self.txt_log.setPlainText("\n".join(self._event_log))
 
     def _toggle_freeze(self, checked: bool) -> None:
         self._frozen = checked
@@ -631,8 +683,21 @@ class Realtime(Overlay):
         self._ema_fps: float = 60.0
         self._last_resets: int = -1
 
-        # Toggleable real-time diagnostics window
+        # Toggleable real-time diagnostics window & telemetry recorder
         self._debug_win: RearRadarDebugWindow | None = None
+        settings_dir = os.path.abspath(self.cfg.path.settings)
+        logs_base_dir = os.path.join(os.path.dirname(settings_dir), "rear_radar_logs")
+        self._recorder = RearRadarSessionRecorder(logs_base_dir)
+        self._rec_seq: int = 0
+        self._rec_mark_id: int = 0
+        self._rec_last_sim_t: float = 0.0
+        self._rec_mark_flash_until: float = 0.0
+        self._pending_bursts: list[Tuple[float, int, int, str]] = []  # (due_mono, mark_id, burst_idx, note)
+        self._rec_margin_px: int = max(int(self.wcfg["record_screenshot_margin_px"]), 0)
+        self._rec_burst_count: int = max(int(self.wcfg["record_mark_burst_count"]), 1)
+        self._rec_burst_interval: float = max(float(self.wcfg["record_mark_burst_interval"]), 0.05)
+        self._rec_max_opp_dist: float = max(float(self.wcfg["record_maximum_opponent_distance"]), 30.0)
+        self._show_rec_indicator: bool = bool(self.wcfg["show_record_indicator"])
 
         # Calibration mode state
         self._calibrating: bool = False
@@ -657,10 +722,12 @@ class Realtime(Overlay):
     # ------------------------------------------------------------------
 
     def start(self):
-        """Start widget and connect calibration & debug signals."""
+        """Start widget and connect calibration, debug, record & mark signals."""
         super().start()
         overlay_signal.rear_radar_calibrate.connect(self._on_calibrate_signal)
         overlay_signal.rear_radar_debug.connect(self._on_debug_signal)
+        overlay_signal.rear_radar_record.connect(self._on_record_signal)
+        overlay_signal.rear_radar_mark.connect(self._on_mark_signal)
         self._refresh_car_profile(force=True)
         if self.wcfg["show_debug_window"]:
             self._set_debug_window_visible(True)
@@ -668,8 +735,11 @@ class Realtime(Overlay):
             self._cal_timer.start(self._update_interval, self)
 
     def stop(self):
-        """Cleanly exit calibration mode, close debug window, stop timers & disconnect signals."""
+        """Cleanly flush recorder, exit calibration, close debug window & disconnect signals."""
         self._cal_timer.stop()
+        self._pending_bursts.clear()
+        if self._recorder.is_recording:
+            self._recorder.stop()
         if self._calibrating:
             self._exit_calibration(save=False)
         if self._cal_panel is not None:
@@ -680,14 +750,16 @@ class Realtime(Overlay):
             self._debug_win.hide()
             self._debug_win.deleteLater()
             self._debug_win = None
-        try:
-            overlay_signal.rear_radar_calibrate.disconnect(self._on_calibrate_signal)
-        except (RuntimeError, TypeError):
-            pass
-        try:
-            overlay_signal.rear_radar_debug.disconnect(self._on_debug_signal)
-        except (RuntimeError, TypeError):
-            pass
+        for sig, slot in (
+            (overlay_signal.rear_radar_calibrate, self._on_calibrate_signal),
+            (overlay_signal.rear_radar_debug, self._on_debug_signal),
+            (overlay_signal.rear_radar_record, self._on_record_signal),
+            (overlay_signal.rear_radar_mark, self._on_mark_signal),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
         super().stop()
 
     @Slot(bool)  # type: ignore[operator]
@@ -701,8 +773,17 @@ class Realtime(Overlay):
         if visible:
             if self._debug_win is None:
                 self._debug_win = RearRadarDebugWindow(
-                    on_close=lambda: self._set_debug_window_visible(False)
+                    on_close=lambda: self._set_debug_window_visible(False),
+                    on_toggle_record=lambda: self._on_record_signal(True),
+                    on_mark=lambda: self._on_mark_signal(True),
                 )
+            self._debug_win.update_record_status(
+                self._recorder.is_recording,
+                self._recorder.frame_count,
+                self._recorder.mark_count,
+                self._recorder.dropped_count,
+                self._recorder.session_dir,
+            )
             self._debug_win.show()
             self._debug_win.raise_()
         elif self._debug_win is not None:
@@ -711,6 +792,144 @@ class Realtime(Overlay):
         if self.wcfg["show_debug_window"] != visible:
             self.wcfg["show_debug_window"] = visible
             self.cfg.save()
+
+    @Slot(bool)  # type: ignore[operator]
+    def _on_record_signal(self, _toggle: bool = True) -> None:
+        """Start or stop async telemetry + screenshot session recording."""
+        if self._recorder.is_recording:
+            self._pending_bursts.clear()
+            out_dir = self._recorder.stop()
+            if self._debug_win is not None:
+                self._debug_win.append_custom_event(f"[REC STOP] saved -> {out_dir}")
+                self._debug_win.update_record_status(
+                    False,
+                    self._recorder.frame_count,
+                    self._recorder.mark_count,
+                    self._recorder.dropped_count,
+                    out_dir,
+                )
+        else:
+            self._start_recording_session()
+        self.update()
+
+    def _start_recording_session(self) -> str:
+        """Start a fresh telemetry recording session."""
+        track_name = ""
+        try:
+            track_name = api.read.session.track_name()
+        except Exception:
+            track_name = ""
+        car_model = self._current_model or self._detect_vehicle_model()
+        sg = self._screen_geom
+        self._rec_seq = 0
+        self._rec_mark_id = 0
+        self._pending_bursts.clear()
+        out_dir = self._recorder.start(
+            track_name=track_name,
+            car_model=car_model,
+            api_name=api.name,
+            profile=self._active_profile,
+            wcfg=self.wcfg,
+            screen_geom=(sg.x(), sg.y(), sg.width(), sg.height()),
+        )
+        if self._debug_win is not None:
+            self._debug_win.append_custom_event(f"[REC START] -> {out_dir}")
+            self._debug_win.update_record_status(True, 0, 0, 0, out_dir)
+        return out_dir
+
+    @Slot(bool)  # type: ignore[operator]
+    def _on_mark_signal(self, _trigger: bool = True) -> None:
+        """Bookmark current frame and capture cropped rear-view monitor PNG burst."""
+        if not self._recorder.is_recording:
+            self._start_recording_session()
+
+        now = monotonic()
+        self._rec_mark_id += 1
+        mark_id = self._rec_mark_id
+        self._rec_mark_flash_until = now + 0.45
+
+        # Grab frame 0 immediately; queue burst frames 1..N-1 aligned with subsequent ticks
+        img_name = self._capture_mark_snapshot(mark_id, burst_idx=0, now=now, note="hotkey")
+        for b_idx in range(1, self._rec_burst_count):
+            due = now + b_idx * self._rec_burst_interval
+            self._pending_bursts.append((due, mark_id, b_idx, "burst"))
+
+        if self._debug_win is not None:
+            self._debug_win.append_custom_event(
+                f"[{self._rec_last_sim_t:7.2f}s] MARK #{mark_id:03d} ({self._rec_burst_count}x PNG) {img_name}"
+            )
+            self._debug_win.update_record_status(
+                True,
+                self._recorder.frame_count,
+                self._recorder.mark_count,
+                self._recorder.dropped_count,
+                self._recorder.session_dir,
+            )
+        self.update()
+
+    def _capture_mark_snapshot(
+        self, mark_id: int, burst_idx: int, now: float, note: str
+    ) -> str:
+        """Grab cropped rear-view monitor PNG (calibrated quad + margin) and enqueue async save."""
+        screen = _find_screen(
+            self._active_profile.get("screen_name", "") if self._active_profile else ""
+        )
+        sg = screen.geometry() if screen is not None else self._screen_geom
+        sw = max(sg.width(), 1)
+        sh = max(sg.height(), 1)
+
+        # Compute current quad in screen-relative pixel coordinates
+        if len(self._local_quad) == 4:
+            wx, wy = self._win_origin
+            quad_on_screen = [(wx + lx - sg.x(), wy + ly - sg.y()) for lx, ly in self._local_quad]
+        else:
+            quad_on_screen = [
+                (pt[0] * sw, pt[1] * sh) for pt in DEFAULT_QUAD
+            ]
+
+        xs = [p[0] for p in quad_on_screen]
+        ys = [p[1] for p in quad_on_screen]
+        margin = self._rec_margin_px
+        rx = max(int(min(xs)) - margin, 0)
+        ry = max(int(min(ys)) - margin, 0)
+        rx2 = min(int(max(xs)) + margin + 1, sw)
+        ry2 = min(int(max(ys)) + margin + 1, sh)
+        rw = max(rx2 - rx, 16)
+        rh = max(ry2 - ry, 16)
+
+        quad_in_crop = [(px - rx, py - ry) for px, py in quad_on_screen]
+        qimage = None
+        if screen is not None:
+            try:
+                pix = screen.grabWindow(0, rx, ry, rw, rh)
+                if not pix.isNull():
+                    qimage = pix.toImage()  # QImage is thread-safe for background PNG encoding
+            except Exception as exc:
+                logger.error("REAR RADAR REC: screen grab failed: %s", exc)
+
+        return self._recorder.enqueue_mark(
+            mark_id=mark_id,
+            burst_index=burst_idx,
+            seq=self._rec_seq,
+            mono_t=now,
+            sim_t=self._rec_last_sim_t,
+            crop_rect=(rx, ry, rw, rh),
+            quad_in_crop=quad_in_crop,
+            qimage=qimage,
+            note=note,
+        )
+
+    def _process_pending_bursts(self, now: float) -> None:
+        """Fire any due burst PNG grabs right after the latest telemetry tick."""
+        if not self._pending_bursts or not self._recorder.is_recording:
+            return
+        remaining: list[Tuple[float, int, int, str]] = []
+        for due, mark_id, burst_idx, note in self._pending_bursts:
+            if now >= due:
+                self._capture_mark_snapshot(mark_id, burst_idx, now, note)
+            else:
+                remaining.append((due, mark_id, burst_idx, note))
+        self._pending_bursts = remaining
 
     def setVisible(self, visible: bool):
         """Prevent TinyPedal auto-hide from hiding the widget while actively calibrating."""
@@ -790,9 +1009,11 @@ class Realtime(Overlay):
             return
 
         self._frame, sim_time = self._sample_and_track(now)
+        self._rec_last_sim_t = sim_time
         self._apply_live_motion_transform()
         self._push_debug_frame(sim_time)
         self.update()
+        self._process_pending_bursts(now)
 
     def _push_debug_frame(self, sim_time: float) -> None:
         if self._debug_win is not None:
@@ -804,6 +1025,14 @@ class Realtime(Overlay):
                 fps=self._ema_fps,
                 sim_time=sim_time,
             )
+            if self._recorder.is_recording and (self._recorder.frame_count % 15 == 0):
+                self._debug_win.update_record_status(
+                    True,
+                    self._recorder.frame_count,
+                    self._recorder.mark_count,
+                    self._recorder.dropped_count,
+                    self._recorder.session_dir,
+                )
 
     def _update_calibration_frame(self) -> None:
         """Compute live or demo targets during calibration mode."""
@@ -934,6 +1163,29 @@ class Realtime(Overlay):
             track_length=track_length,
             now_time=now,
         )
+
+        if self._recorder.is_recording:
+            self._rec_seq += 1
+            inp_read = api.read.inputs
+            inputs_tuple = (
+                inp_read.throttle_raw(),
+                inp_read.brake_raw(),
+                inp_read.steering(),
+            )
+            record = serialize_frame_record(
+                seq=self._rec_seq,
+                mono_t=now,
+                sim_t=plr_elapsed,
+                track_length=track_length,
+                player=player,
+                opponents=opponents,
+                frame=frame,
+                motion=self._motion_state,
+                inputs=inputs_tuple,
+                max_opp_dist=self._rec_max_opp_dist,
+            )
+            self._recorder.enqueue_frame(record)
+
         return frame, plr_elapsed
 
     # ------------------------------------------------------------------
@@ -1581,6 +1833,8 @@ class Realtime(Overlay):
         menu.addSeparator()
         menu.addAction("Calibrate Rear Monitor")
         menu.addAction("Toggle Debug Window")
+        menu.addAction("Stop Recording" if self._recorder.is_recording else "Start Recording")
+        menu.addAction("MARK + Crop PNG")
         menu.addAction("Config")
         menu.addSeparator()
         menu.addAction("Reload")
@@ -1594,6 +1848,10 @@ class Realtime(Overlay):
             self.enter_calibration()
         elif action == "Toggle Debug Window":
             self._on_debug_signal(True)
+        elif action in ("Start Recording", "Stop Recording"):
+            self._on_record_signal(True)
+        elif action == "MARK + Crop PNG":
+            self._on_mark_signal(True)
         elif action == "Config":
             config_widget(self.widget_name)
         elif action == "Reload":
@@ -1633,11 +1891,36 @@ class Realtime(Overlay):
         else:
             self._paint_vector_mode(painter, flash_on)
 
+        # Tiny unobtrusive REC dot / brief MARK confirmation in top-center of monitor
+        if self._show_rec_indicator and not self._calibrating:
+            if now < self._rec_mark_flash_until:
+                self._draw_status_pill(painter, "MARK", QColor("#CC2266CC"))
+            elif self._recorder.is_recording:
+                self._draw_status_pill(painter, "REC", QColor("#CCBB2222"))
+
         painter.restore()
 
         # 2. Unclipped calibration handles & quad border
         if self._calibrating:
             self._draw_calibration_handles(painter)
+
+    def _draw_status_pill(self, painter: QPainter, label: str, bg_color: QColor) -> None:
+        """Draw tiny unobtrusive REC / MARK confirmation badge near top-center of monitor."""
+        pt = self._map_pt(0.50, 0.065)
+        painter.save()
+        font = QFont(self._font_badge)
+        font.setPixelSize(10)
+        painter.setFont(font)
+        fm = QFontMetrics(font)
+        tw = fm.horizontalAdvance(label)
+        th = fm.height()
+        rect = QRectF(pt.x() - tw * 0.5 - 5, pt.y() - th * 0.5 - 1, tw + 10, th + 2)
+        painter.setPen(QPen(QColor("#AA000000"), 1.0))
+        painter.setBrush(QBrush(bg_color))
+        painter.drawRoundedRect(rect, 3.0, 3.0)
+        painter.setPen(QColor("#FFFFFF"))
+        painter.drawText(rect, Qt.AlignCenter, label)
+        painter.restore()
 
     def _paint_lcd_mode(self, painter: QPainter, flash_on: bool) -> None:
         """Render flat scene onto low-res in-car LCD buffer, add subtle scanlines/tint, warp onto quad."""

@@ -82,6 +82,8 @@ class OverlaySignal(QObject):
     iconify: SignalInstance = qt_signal(bool)
     rear_radar_calibrate: SignalInstance = qt_signal(bool)
     rear_radar_debug: SignalInstance = qt_signal(bool)
+    rear_radar_record: SignalInstance = qt_signal(bool)
+    rear_radar_mark: SignalInstance = qt_signal(bool)
     __slots__ = ()
 
 

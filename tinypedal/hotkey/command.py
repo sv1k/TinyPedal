@@ -271,6 +271,26 @@ def hotkey_rear_radar_debug():
     overlay_signal.rear_radar_debug.emit(True)
 
 
+def hotkey_rear_radar_record():
+    """Command - start/stop rear-view monitor radar telemetry recording"""
+    if not cfg.user.setting["rear_radar"]["enable"]:
+        cfg.user.setting["rear_radar"]["enable"] = True
+        wctrl.start("rear_radar")
+        cfg.save()
+        app_signal.refresh.emit(True)
+    overlay_signal.rear_radar_record.emit(True)
+
+
+def hotkey_rear_radar_mark():
+    """Command - bookmark current frame and capture cropped rear monitor PNG burst"""
+    if not cfg.user.setting["rear_radar"]["enable"]:
+        cfg.user.setting["rear_radar"]["enable"] = True
+        wctrl.start("rear_radar")
+        cfg.save()
+        app_signal.refresh.emit(True)
+    overlay_signal.rear_radar_mark.emit(True)
+
+
 @constantclass
 class COMMANDS:
     """Command list constants - 0 hotkey name, 1 hotkey function"""
@@ -294,6 +314,8 @@ class COMMANDS:
         ("cycle_deltabest_source", hotkey_cycle_deltabest_source),
         ("rear_radar_calibrate", hotkey_rear_radar_calibrate),
         ("rear_radar_debug", hotkey_rear_radar_debug),
+        ("rear_radar_record", hotkey_rear_radar_record),
+        ("rear_radar_mark", hotkey_rear_radar_mark),
         ("restart_application", hotkey_restart_application),
         ("quit_application", hotkey_quit_application),
     )

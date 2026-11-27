@@ -157,6 +157,8 @@ CFG_INTEGER = (
     "double_side_led_gap|"
     "layout|"
     "lcd_resolution_width|"
+    "record_screenshot_margin_px|"
+    "record_mark_burst_count|"
     "maximum_paused_frames|"
     "maximum_queue|"
     "number_of|"

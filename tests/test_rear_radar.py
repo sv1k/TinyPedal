@@ -7,7 +7,9 @@ hairpin ghost rejection, and profile validation.
 from __future__ import annotations
 
 import math
+import os
 import sys
+import tempfile
 import unittest
 
 sys.path.append(".")
@@ -50,6 +52,12 @@ from tinypedal.setting.default_rear_radar import (
     validate_rear_radar_profiles,
 )
 from tinypedal.setting.default_widget import WIDGET_DEFAULT
+from tinypedal.userfile.rear_radar_log import (
+    RearRadarSessionRecorder,
+    load_rear_radar_log,
+    serialize_frame_record,
+)
+from tools.analyze_rear_radar_log import analyze_session, replay_frames
 
 
 def _make_vehicle(
@@ -483,6 +491,100 @@ class TestCockpitMotionCompensator(unittest.TestCase):
         # Positive clockwise roll moves a right-side screen DOWN (+y) in addition to +5px dy
         self.assertGreater(moved[0][1], quad[0][1] + 5.0)
         self.assertGreater(moved[1][1], moved[0][1])  # right edge dropped further than left edge
+
+
+class TestRearRadarRecorderAndAnalyzer(unittest.TestCase):
+    """Verify async .jsonl.gz recording, MARK metadata, offline replay, and ground-truth scoring."""
+
+    def test_record_load_replay_and_ground_truth_pass_analysis(self):
+        wcfg = dict(WIDGET_DEFAULT["rear_radar"])
+        wcfg["velocity_smoothing_time"] = 0.0
+        wcfg["overtake_confirm_time"] = 0.05
+        profile = new_rear_radar_profile(screen_name="DP-1")
+        rcfg = RearRadarConfig.from_wcfg(wcfg)
+        cam = RearCameraParams.from_profile(profile, mirror_horizontal=True)
+        tracker = RearRadarTracker(rcfg)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rec = RearRadarSessionRecorder(tmpdir)
+            session_dir = rec.start(
+                track_name="Spa-Francorchamps",
+                car_model="Porsche 911 GT3 R LMGT3",
+                api_name="Le Mans Ultimate",
+                profile=profile,
+                wcfg=wcfg,
+                screen_geom=(0, 0, 1920, 1080),
+            )
+
+            # Simulate a 3.2s overtake where a Hypercar closes at +15 m/s from 32m behind
+            # and pulls 2.2m to the player's LEFT to complete a clean pass.
+            dt = 0.05
+            for step in range(65):
+                t = step * dt
+                plr_z = -50.0 * t
+                opp_z = 32.0 - 65.0 * t  # relative z_rear = 32 - 15*t (crosses 0 at t=2.13s)
+                # Pulls left (+X) starting at t=0.4s
+                opp_x = min(2.2, max(0.0, (t - 0.4) * 1.8))
+                vx_left = 1.8 if 0.4 <= t <= 1.62 else 0.0
+
+                plr = _make_vehicle(
+                    slot_id=0, is_player=True, veh_class="GT3",
+                    pos=(0.0, 0.0, plr_z), local_vel=(0.0, 0.0, -50.0), t=t,
+                )
+                opp = _make_vehicle(
+                    slot_id=7, driver="HyperPass", veh_class="Hypercar",
+                    pos=(opp_x, 0.0, opp_z), local_vel=(vx_left, 0.0, -65.0),
+                    est_laptime=100.0, t=t,
+                )
+                out = tracker.update(plr, [opp], cam, now_time=t)
+                frame_dict = serialize_frame_record(
+                    seq=step + 1,
+                    mono_t=t,
+                    sim_t=t,
+                    track_length=7004.0,
+                    player=plr,
+                    opponents=[opp],
+                    frame=out,
+                    motion=MotionCompensationState(),
+                    inputs=(1.0, 0.0, 0.0),
+                )
+                rec.enqueue_frame(frame_dict)
+                if step == 20:
+                    rec.enqueue_mark(
+                        mark_id=1,
+                        burst_index=0,
+                        seq=step + 1,
+                        mono_t=t,
+                        sim_t=t,
+                        crop_rect=(1150, 660, 540, 320),
+                        quad_in_crop=[(40.0, 40.0), (500.0, 40.0), (500.0, 280.0), (40.0, 280.0)],
+                        qimage=None,
+                        note="test_mark",
+                    )
+
+            rec.stop()
+            self.assertTrue(os.path.exists(os.path.join(session_dir, "telemetry.jsonl.gz")))
+
+            header, frames, marks = load_rear_radar_log(session_dir)
+            self.assertEqual(header["track_name"], "Spa-Francorchamps")
+            self.assertEqual(len(frames), 65)
+            self.assertEqual(len(marks), 1)
+            self.assertEqual(marks[0]["seq"], 21)
+
+            # Analyze recorded session: must detect 1 true pass on LEFT with TRUE_POS arrow & blind spot
+            report = analyze_session(header, frames, marks)
+            self.assertEqual(len(report.actual_passes), 1)
+            self.assertEqual(report.actual_passes[0].pass_side, OVERTAKE_LEFT)
+            self.assertTrue(report.actual_passes[0].arrow_correct_side)
+            self.assertTrue(report.actual_passes[0].blind_spot_triggered)
+            self.assertGreater(report.actual_passes[0].arrow_lead_s, 0.5)
+            self.assertTrue(any(ep.verdict == "TRUE_POS" for ep in report.arrow_episodes))
+
+            # Offline A/B replay reproduces the exact same pass detection & arrow outcome
+            replayed = replay_frames(header, frames, radar_cfg=rcfg, camera=cam)
+            rep_report = analyze_session(header, replayed, marks)
+            self.assertEqual(len(rep_report.actual_passes), 1)
+            self.assertEqual(len(rep_report.arrow_episodes), len(report.arrow_episodes))
 
 
 if __name__ == "__main__":
