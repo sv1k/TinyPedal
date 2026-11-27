@@ -114,7 +114,9 @@ class TestRearRadar3DMathAndHomography(unittest.TestCase):
                 self.assertAlmostEqual(a, b, places=9)
 
     def test_mirror_flip_left_maps_to_left_of_monitor(self):
-        cam = RearCameraParams(cam_hfov=70.0, cam_pitch=0.0, mirror_horizontal=True)
+        cam = RearCameraParams(
+            cam_hfov=70.0, cam_pitch=0.0, cam_yaw=0.0, horizon_offset=0.0, mirror_horizontal=True
+        )
         # Car 4m to player's LEFT (+X_left = +4) at 20m behind (+Z_rear = +20)
         x_cam, y_cam, z_cam = local_to_camera_frame(4.0, 0.0, 20.0, cam)
         self.assertLess(x_cam, 0.0)
@@ -183,13 +185,16 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
     def setUp(self) -> None:
         self.cfg = RearRadarConfig()
         self.cam = RearCameraParams(
-            cam_hfov=70.0,
+            cam_hfov=78.0,
             cam_pitch=0.0,
+            cam_yaw=0.0,
             cam_offset_x=0.0,
             cam_offset_y=1.0,
-            cam_offset_z=2.0,
+            cam_offset_z=0.5,
+            horizon_offset=0.0,
             target_height_offset=0.6,
-            opponent_half_length=2.0,
+            opponent_half_length=0.0,
+            bumper_distance_offset=4.0,
         )
 
     def test_front_bumper_distance_and_safe_caution_critical_progression(self):
@@ -327,12 +332,13 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
             local_rot=(0.0, omega_y, 0.0),
             t=10.0,
         )
-        # Opponent 20m behind on same circular arc: heading is rotated by -z/R so world V_x ≈ +omega_y * z
-        arc_angle = z_behind / radius
+        # Opponent 24m CG-to-CG behind on same circular arc: heading is rotated by -cg_z/R so world V_x ≈ +omega_y * cg_z
+        cg_behind = z_behind + 4.0
+        arc_angle = cg_behind / radius
         opp = _make_vehicle(
             slot_id=1,
             driver="Follower",
-            pos=(0.0, 0.0, z_behind + 4.0),  # 20m bumper-to-cam
+            pos=(0.0, 0.0, cg_behind),  # 20m bumper-to-bumper, 24m CG-to-CG
             yaw=-arc_angle,
             local_vel=(0.0, 0.0, -speed),
             t=10.0,
@@ -343,6 +349,31 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         self.assertGreater(abs(t0.raw_lateral_speed), 3.0)
         self.assertLess(abs(t0.corr_lateral_speed), 0.35)
         self.assertEqual(t0.overtake_dir, OVERTAKE_NONE)
+
+    def test_retreating_car_and_wide_hairpin_never_trigger_overtake_arrow(self):
+        """Cars retreating back toward centerline or >5.5m wide in a hairpin must not fire arrows."""
+        cfg = RearRadarConfig(
+            velocity_smoothing_tau=0.0,
+            overtake_confirm_time=0.0,
+            lateral_velocity_source="Coriolis Corrected",
+        )
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
+
+        # Car on RIGHT (+3.2m screen -> -3.2m local X) retreating LEFT back toward center (vx_left = +1.5 -> v_lat = -1.5)
+        tracker1 = RearRadarTracker(cfg)
+        opp_retreat = _make_vehicle(
+            slot_id=21, driver="Retreat", pos=(-3.2, 0.0, 14.0), local_vel=(1.5, 0.0, -65.0), t=10.0
+        )
+        f1 = tracker1.update(plr, [opp_retreat], self.cam, now_time=10.0)
+        self.assertEqual(f1.primary_overtake_dir, OVERTAKE_NONE)
+
+        # Car 11m off to the right in a tight hairpin -> blocked by overtake_max_lateral_offset (5.5m)
+        tracker2 = RearRadarTracker(cfg)
+        opp_wide = _make_vehicle(
+            slot_id=22, driver="HairpinWide", pos=(-11.0, 0.0, 22.0), local_vel=(0.0, 0.0, -68.0), t=10.0
+        )
+        f2 = tracker2.update(plr, [opp_wide], self.cam, now_time=10.0)
+        self.assertEqual(f2.primary_overtake_dir, OVERTAKE_NONE)
 
     def test_blind_spot_overlap_zero_dead_zone(self):
         tracker = RearRadarTracker(self.cfg)

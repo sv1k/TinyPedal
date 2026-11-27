@@ -14,6 +14,7 @@ pacenotes/
 tracknotes/
 carsetups/
 rear_radar_logs/
+radar_logs/
 
 # pipenv stuff
 Pipfile

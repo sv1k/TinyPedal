@@ -38,16 +38,17 @@ REAR_RADAR_PROFILE_DEFAULT: Mapping[str, Any] = MappingProxyType({
     "enabled": True,
     "screen_name": "",
     "quad": [[x, y] for x, y in DEFAULT_QUAD],
-    "cam_hfov": 70.0,
+    "cam_hfov": 78.0,
     "cam_vfov": 0.0,
     "cam_pitch": -2.0,
-    "cam_yaw": 0.0,
-    "cam_offset_x": 0.0,
+    "cam_yaw": 4.0,
+    "cam_offset_x": 0.25,
     "cam_offset_y": 1.0,
-    "cam_offset_z": 2.2,
-    "horizon_offset": 0.0,
+    "cam_offset_z": 0.50,
+    "horizon_offset": 0.07,
     "target_height_offset": 0.55,
-    "opponent_half_length": 2.25,
+    "opponent_half_length": 0.0,
+    "bumper_distance_offset": 4.45,
     "corner_radius": 0.0,
 })
 
@@ -66,6 +67,7 @@ _FLOAT_KEYS = (
     "horizon_offset",
     "target_height_offset",
     "opponent_half_length",
+    "bumper_distance_offset",
     "corner_radius",
 )
 

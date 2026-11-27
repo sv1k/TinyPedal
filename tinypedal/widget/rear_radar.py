@@ -265,10 +265,12 @@ class CalibrationPanel(QWidget):
             ("cam_yaw", "Cam Yaw (°)", -30.0, 30.0, 0.5, 2),
             ("horizon_offset", "Horizon Shift", -0.5, 0.5, 0.01, 3),
             ("corner_radius", "Bezel Radius", 0.0, 0.25, 0.01, 2),
+            ("cam_offset_x", "Cam Offset X (m)", -1.5, 1.5, 0.05, 2),
             ("cam_offset_y", "Cam Height Y (m)", -1.0, 3.0, 0.05, 2),
-            ("cam_offset_z", "Cam Rear Z (m)", -1.0, 5.0, 0.1, 2),
+            ("cam_offset_z", "Cam Optical Z (m)", -3.0, 5.0, 0.1, 2),
             ("target_height_offset", "Target Height (m)", -0.5, 2.5, 0.05, 2),
-            ("opponent_half_length", "Car Half-Len (m)", 0.0, 4.0, 0.1, 2),
+            ("opponent_half_length", "Opt Target Z (m)", 0.0, 4.0, 0.1, 2),
+            ("bumper_distance_offset", "Bumper Clear (m)", 0.0, 6.0, 0.1, 2),
         )
         for idx, (key, label, lo, hi, step, dec) in enumerate(fields):
             row = 3 + idx // 2
@@ -690,6 +692,7 @@ class Realtime(Overlay):
         self._recorder = RearRadarSessionRecorder(logs_base_dir)
         self._rec_seq: int = 0
         self._rec_mark_id: int = 0
+        self._rec_track_name: str = ""
         self._rec_last_sim_t: float = 0.0
         self._rec_mark_flash_until: float = 0.0
         self._pending_bursts: list[Tuple[float, int, int, str]] = []  # (due_mono, mark_id, burst_idx, note)
@@ -823,6 +826,7 @@ class Realtime(Overlay):
         sg = self._screen_geom
         self._rec_seq = 0
         self._rec_mark_id = 0
+        self._rec_track_name = track_name
         self._pending_bursts.clear()
         out_dir = self._recorder.start(
             track_name=track_name,
@@ -1165,6 +1169,15 @@ class Realtime(Overlay):
         )
 
         if self._recorder.is_recording:
+            # Auto-split recording into a fresh folder if track changed (e.g. Daytona -> Spa)
+            try:
+                cur_track = api.read.session.track_name()
+            except Exception:
+                cur_track = ""
+            if cur_track and self._rec_track_name and cur_track != self._rec_track_name:
+                self._recorder.stop()
+                self._start_recording_session()
+
             self._rec_seq += 1
             inp_read = api.read.inputs
             inputs_tuple = (
@@ -1618,7 +1631,8 @@ class Realtime(Overlay):
         for key in (
             "cam_hfov", "cam_vfov", "cam_pitch", "cam_yaw",
             "cam_offset_x", "cam_offset_y", "cam_offset_z",
-            "horizon_offset", "target_height_offset", "opponent_half_length", "corner_radius",
+            "horizon_offset", "target_height_offset", "opponent_half_length",
+            "bumper_distance_offset", "corner_radius",
         ):
             if key in src:
                 self._cal_profile[key] = float(src[key])
@@ -2076,7 +2090,7 @@ class Realtime(Overlay):
             painter.setPen(outline_pen)
             painter.setBrush(QBrush(fill))
 
-            if self.wcfg["show_distance_scale"] and 0.0 <= target.distance <= max_d:
+            if 0.0 <= target.distance <= max_d:
                 frac = min(max(target.distance / max_d, 0.0), 1.0)
                 v_pos = bot_v - frac * span_v
                 u_base = 0.008
@@ -2087,7 +2101,7 @@ class Realtime(Overlay):
                 ))
                 painter.drawPolygon(pip)
 
-            if self.wcfg["show_ttc_scale"] and isfinite(target.ttc) and 0.0 <= target.ttc <= max_t:
+            if isfinite(target.ttc) and 0.0 <= target.ttc <= max_t:
                 frac = min(max(target.ttc / max_t, 0.0), 1.0)
                 v_pos = bot_v - frac * span_v
                 u_base = 0.992
@@ -2165,6 +2179,21 @@ class Realtime(Overlay):
 
             if show_badge and self._color_mode != COLOR_MODE_CLASS_FILL:
                 self._draw_class_tag(painter, map_pt, u, vc - dv - 0.028, class_alias, class_col, lcd_buf_h)
+
+        elif target.overtake_dir != OVERTAKE_NONE and self.wcfg["show_overtake_arrow"]:
+            # When horizontal red overtake arrow is active for this car, draw only its anchor pin
+            # (prevents redundant giant red V-chevron from colliding with the overtake arrow)
+            diamond_pin = self._poly(map_pt, (
+                (u, v_pin - pin_v * 1.25),
+                (u + pin_u * 1.25, v_pin),
+                (u, v_pin + pin_v * 1.25),
+                (u - pin_u * 1.25, v_pin),
+            ))
+            painter.setPen(QPen(self._color_outline, max(pen_w, 1.1)))
+            painter.setBrush(QBrush(fill_col))
+            painter.drawPolygon(diamond_pin)
+            if show_badge and class_alias:
+                self._draw_class_tag(painter, map_pt, u, v_pin - pin_v * 2.2, class_alias, class_col, lcd_buf_h)
 
         else:
             # Bold Bosch CAS-M V-chevron + vertical stem + headlight anchor diamond
@@ -2269,10 +2298,10 @@ class Realtime(Overlay):
             return
 
         s = self._overtake_scale
-        v_mid = 0.34
-        half_shaft = 0.036 * s
-        half_head = 0.112 * s
-        head_len = 0.122 * s
+        v_mid = 0.25
+        half_shaft = 0.028 * s
+        half_head = 0.092 * s
+        head_len = 0.115 * s
 
         if direction == OVERTAKE_LEFT:
             tip_u = 0.075

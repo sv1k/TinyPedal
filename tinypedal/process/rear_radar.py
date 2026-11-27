@@ -92,35 +92,37 @@ IDENTITY_MAT3: Mat3 = (
 
 @dataclass(frozen=True)
 class RearCameraParams:
-    """Per-car rear-view camera intrinsics & mount extrinsics."""
+    """Per-car rear-view camera intrinsics & mount extrinsics (calibrated to LMU virtual mirror)."""
 
-    cam_hfov: float = 70.0          # Horizontal FOV in degrees
+    cam_hfov: float = 78.0          # Horizontal FOV in degrees (LMU virtual mirror ~78 deg)
     cam_vfov: float = 0.0           # Vertical FOV in degrees (0 = auto from HFOV & quad aspect)
     cam_pitch: float = -2.0         # Camera pitch in degrees (negative tilts downward)
-    cam_yaw: float = 0.0            # Camera yaw in degrees (positive looks right on display)
-    cam_offset_x: float = 0.0       # Camera local X offset (+left, meters)
+    cam_yaw: float = 4.0            # Camera yaw in degrees (positive shifts view left on display)
+    cam_offset_x: float = 0.25      # Camera local X offset (+left / driver side, meters)
     cam_offset_y: float = 1.0       # Camera local Y offset (+up from CG, meters)
-    cam_offset_z: float = 2.2       # Camera local Z offset (+rear from CG, meters)
-    horizon_offset: float = 0.0     # Vertical normalized shift on screen (-up / +down)
+    cam_offset_z: float = 0.50      # Virtual mirror optical Z offset (+rear from CG, meters)
+    horizon_offset: float = 0.07    # Vertical normalized shift on screen (-up / +down)
     mirror_horizontal: bool = True  # Mirror left/right like a real rear-view camera display
-    target_height_offset: float = 0.55  # Height above opponent CG to anchor pin (headlights/windshield)
-    opponent_half_length: float = 2.25  # Distance from opponent CG to front bumper (meters)
+    target_height_offset: float = 0.55  # Height above opponent CG to anchor pin (windshield/roof)
+    opponent_half_length: float = 0.0   # Optical target Z offset toward opponent nose (0 = visual CG center)
+    bumper_distance_offset: float = 4.45  # Physical player-rear + opponent-front CG clearance (meters)
 
     @classmethod
     def from_profile(cls, profile: Mapping, mirror_horizontal: bool = True) -> RearCameraParams:
         """Build camera params from a car profile dict."""
         return cls(
-            cam_hfov=max(float(profile.get("cam_hfov", 70.0)), 10.0),
+            cam_hfov=max(float(profile.get("cam_hfov", 78.0)), 10.0),
             cam_vfov=max(float(profile.get("cam_vfov", 0.0)), 0.0),
             cam_pitch=float(profile.get("cam_pitch", -2.0)),
-            cam_yaw=float(profile.get("cam_yaw", 0.0)),
-            cam_offset_x=float(profile.get("cam_offset_x", 0.0)),
+            cam_yaw=float(profile.get("cam_yaw", 4.0)),
+            cam_offset_x=float(profile.get("cam_offset_x", 0.25)),
             cam_offset_y=float(profile.get("cam_offset_y", 1.0)),
-            cam_offset_z=float(profile.get("cam_offset_z", 2.2)),
-            horizon_offset=float(profile.get("horizon_offset", 0.0)),
+            cam_offset_z=float(profile.get("cam_offset_z", 0.50)),
+            horizon_offset=float(profile.get("horizon_offset", 0.07)),
             mirror_horizontal=mirror_horizontal,
             target_height_offset=float(profile.get("target_height_offset", 0.55)),
-            opponent_half_length=max(float(profile.get("opponent_half_length", 2.25)), 0.0),
+            opponent_half_length=max(float(profile.get("opponent_half_length", 0.0)), 0.0),
+            bumper_distance_offset=max(float(profile.get("bumper_distance_offset", 4.45)), 0.0),
         )
 
 
@@ -149,13 +151,14 @@ class RearRadarConfig:
     # Overtake / dive-bomb prediction
     overtake_max_distance: float = 32.0
     overtake_ttc: float = 2.0
-    overtake_min_closing_speed: float = 2.0   # m/s (~7.2 km/h) minimum closing speed for dive arrow
-    overtake_confirm_time: float = 0.12       # seconds sustained lateral commit before firing arrow
-    overtake_prediction_time: float = 1.5
+    overtake_min_closing_speed: float = 2.8   # m/s (~10 km/h) minimum closing speed for dive arrow
+    overtake_confirm_time: float = 0.18       # seconds sustained lateral commit before firing arrow
+    overtake_prediction_time: float = 0.95    # seconds linear lateral lookahead (damped in corners)
     overtake_lateral_threshold: float = 0.95  # meters from centerline at t_pred
+    overtake_max_lateral_offset: float = 5.5  # max |x| corridor (blocks wide hairpin/chicane cars)
     overtake_lateral_speed: float = 0.50      # m/s lateral speed supporting commit
     overtake_min_offset: float = 0.45         # meters immediate lateral offset supporting commit
-    lateral_velocity_source: str = LAT_VEL_CORIOLIS
+    lateral_velocity_source: str = LAT_VEL_FINITE_DIFF
     omega_compensation_sign: float = 1.0      # +1 standard right-hand, -1 inverted, 0 disabled
 
     # Blind-spot / side-by-side overlap zone (meters, CG-to-CG)
@@ -201,13 +204,14 @@ class RearRadarConfig:
             min_closing_speed=max(float(wcfg.get("minimum_closing_speed", 0.5)), 0.05),
             overtake_max_distance=max(float(wcfg.get("overtake_maximum_distance", 32.0)), 5.0),
             overtake_ttc=max(float(wcfg.get("overtake_ttc_threshold", 2.0)), 0.2),
-            overtake_min_closing_speed=max(float(wcfg.get("overtake_minimum_closing_speed", 2.0)), 0.0),
-            overtake_confirm_time=max(float(wcfg.get("overtake_confirm_time", 0.12)), 0.0),
-            overtake_prediction_time=max(float(wcfg.get("overtake_prediction_time", 1.5)), 0.2),
+            overtake_min_closing_speed=max(float(wcfg.get("overtake_minimum_closing_speed", 2.8)), 0.0),
+            overtake_confirm_time=max(float(wcfg.get("overtake_confirm_time", 0.18)), 0.0),
+            overtake_prediction_time=max(float(wcfg.get("overtake_prediction_time", 0.95)), 0.2),
             overtake_lateral_threshold=max(float(wcfg.get("overtake_lateral_threshold", 0.95)), 0.2),
+            overtake_max_lateral_offset=max(float(wcfg.get("overtake_maximum_lateral_offset", 5.5)), 1.5),
             overtake_lateral_speed=max(float(wcfg.get("overtake_lateral_speed_threshold", 0.5)), 0.05),
             overtake_min_offset=max(float(wcfg.get("overtake_minimum_lateral_offset", 0.45)), 0.05),
-            lateral_velocity_source=str(wcfg.get("rear_radar_lateral_velocity_source", LAT_VEL_CORIOLIS)),
+            lateral_velocity_source=str(wcfg.get("rear_radar_lateral_velocity_source", LAT_VEL_FINITE_DIFF)),
             omega_compensation_sign=float(wcfg.get("coriolis_compensation_sign", 1.0)),
             blind_spot_ahead_distance=max(float(wcfg.get("blind_spot_ahead_distance", 4.8)), 0.5),
             blind_spot_behind_distance=max(float(wcfg.get("blind_spot_behind_distance", 3.2)), 0.5),
@@ -922,7 +926,14 @@ class RearRadarTracker:
                             blind_right_dist = abs_lat
                             blind_right_cls = opp.vehicle_class
 
-            # Front-bumper / headlight anchor point of approaching vehicle in world space
+            # Physical bumper-to-bumper longitudinal distance (decoupled from optical camera depth!)
+            bumper_dist = cg_rear - camera.bumper_distance_offset
+            if bumper_dist < cfg.min_detection_distance or bumper_dist > max_dist:
+                state.last_time = now
+                state.last_pos = opp.pos_xyz
+                continue
+
+            # Optical target anchor point (visual CG/windshield center by default) in world space
             nose_offset_world = mat3_mul_vec(
                 opp_ori,
                 (0.0, camera.target_height_offset, -camera.opponent_half_length),
@@ -939,13 +950,7 @@ class RearRadarTracker:
             )
             rel_left, rel_up, rel_rear = mat3_t_mul_vec(plr_ori, dp_cam_world)
 
-            # Quick depth reject before trig/projection
-            if rel_rear < cfg.min_detection_distance or rel_rear > max_dist:
-                state.last_time = now
-                state.last_pos = opp.pos_xyz
-                continue
-
-            # Transform into rear camera optical frame & project onto monitor
+            # Transform into virtual rear-mirror optical frame & project onto monitor
             x_cam, y_cam, z_cam = local_to_camera_frame(rel_left, rel_up, rel_rear, camera)
             u, v, in_fov = project_to_monitor(x_cam, y_cam, z_cam, camera, monitor_aspect)
             if not in_fov:
@@ -953,7 +958,7 @@ class RearRadarTracker:
                 state.last_pos = opp.pos_xyz
                 continue
 
-            # True 3D relative velocity vector in player-local frame
+            # True 3D relative velocity vector in player-local frame (chassis-relative, unskewed by cam_yaw)
             v_rel_world = (
                 opp_vel_world[0] - plr_vel_world[0],
                 opp_vel_world[1] - plr_vel_world[1],
@@ -961,11 +966,11 @@ class RearRadarTracker:
             )
             v_left, _v_up, v_rear = mat3_t_mul_vec(plr_ori, v_rel_world)
 
-            # Rotating-frame Coriolis term (omega_player x r_local) cancels road curvature & yaw sweeps
+            # Rotating-frame Coriolis term (omega_player x r_cg) cancels road curvature & yaw sweeps
             wx, wy, wz = player.local_rot
             om_sign = cfg.omega_compensation_sign
-            cross_x = (wy * rel_rear - wz * rel_up) * om_sign
-            cross_z = (wx * rel_up - wy * rel_left) * om_sign
+            cross_x = (wy * cg_rear - wz * cg_up) * om_sign
+            cross_z = (wx * cg_up - wy * cg_left) * om_sign
 
             v_left_corr = v_left - cross_x
             v_rear_corr = v_rear - cross_z
@@ -974,10 +979,9 @@ class RearRadarTracker:
             raw_v_lat = -v_left if camera.mirror_horizontal else v_left
             corr_v_lat = -v_left_corr if camera.mirror_horizontal else v_left_corr
 
-            # Camera-space finite-difference lateral velocity (coordinate-convention immune cross-check)
+            # Chassis-relative finite-difference lateral velocity (coordinate-convention immune)
             if state.has_x_cam and dt_slot > 1e-4:
-                inst_fd_lat = (x_cam - state.last_x_cam) / dt_slot
-                # Clamp single-tick spikes
+                inst_fd_lat = (cg_screen_x - state.last_x_cam) / dt_slot
                 inst_fd_lat = max(min(inst_fd_lat, 25.0), -25.0)
             else:
                 inst_fd_lat = corr_v_lat
@@ -1001,7 +1005,7 @@ class RearRadarTracker:
                 else:
                     state.ema_v_lat_fd += alpha * (inst_fd_lat - state.ema_v_lat_fd)
 
-            state.last_x_cam = x_cam
+            state.last_x_cam = cg_screen_x
             state.has_x_cam = True
             state.last_time = now
             state.last_pos = opp.pos_xyz
@@ -1014,23 +1018,23 @@ class RearRadarTracker:
             else:
                 v_lat = state.ema_v_lat_corr
 
-            ttc = (z_cam / v_close) if v_close >= cfg.min_closing_speed else float("inf")
+            ttc = (bumper_dist / v_close) if v_close >= cfg.min_closing_speed else float("inf")
 
             # Evaluate Bosch CAS-M threat state + hysteresis + diagnostic reasons
-            threat, threat_reason = self._evaluate_threat(state, z_cam, v_close, ttc, is_faster, now)
+            threat, threat_reason = self._evaluate_threat(state, bumper_dist, v_close, ttc, is_faster, now)
             overtake_dir, x_pred, overtake_reason = self._evaluate_overtake(
-                state, threat, x_cam, z_cam, v_close, v_lat, ttc, is_faster, now
+                state, threat, cg_screen_x, bumper_dist, v_close, v_lat, ttc, is_faster, wy, now
             )
 
             # Composite urgency score (higher = more urgent)
             ttc_term = (10.0 / max(ttc, 0.25)) if isfinite(ttc) else 0.0
-            dist_term = 25.0 / max(z_cam, 1.5)
+            dist_term = 25.0 / max(bumper_dist, 1.5)
             class_bonus = 1.35 if is_faster else 1.0
             threat_bonus = threat * 15.0
             urgency = (ttc_term + dist_term) * class_bonus + threat_bonus
 
             # Smooth proximity icon scale [0.65 .. 1.35]
-            dist_frac = 1.0 - min(max(z_cam / max(max_dist, 1.0), 0.0), 1.0)
+            dist_frac = 1.0 - min(max(bumper_dist / max(max_dist, 1.0), 0.0), 1.0)
             prox_scale = 0.65 + 0.70 * (dist_frac * dist_frac)
 
             candidates.append(
@@ -1039,8 +1043,8 @@ class RearRadarTracker:
                     driver_name=opp.driver_name,
                     vehicle_class=opp.vehicle_class,
                     is_faster_class=is_faster,
-                    distance=z_cam,
-                    lateral_offset=x_cam,
+                    distance=bumper_dist,
+                    lateral_offset=cg_screen_x,
                     closing_speed=v_close,
                     lateral_speed=v_lat,
                     ttc=ttc,
@@ -1203,11 +1207,15 @@ class RearRadarTracker:
         v_lat: float,
         ttc: float,
         is_faster: bool,
+        player_yaw_rate: float,
         now: float,
     ) -> Tuple[int, float, str]:
-        """Detect committed left/right overtake or dive-bomb requiring real closing speed & debounce."""
+        """Detect committed left/right overtake requiring closing speed, same-side corridor & debounce."""
         cfg = self.cfg
-        t_pred = min(ttc, cfg.overtake_prediction_time) if isfinite(ttc) else 0.0
+        # Damp linear prediction horizon during tight turns so steering yaw doesn't overshoot x_pred
+        abs_wy = abs(player_yaw_rate)
+        yaw_damp = 1.0 + max(abs_wy - 0.20, 0.0) * 4.0
+        t_pred = (min(ttc, cfg.overtake_prediction_time) / yaw_damp) if isfinite(ttc) else 0.0
         x_pred = x_screen + v_lat * t_pred
 
         raw_dir = OVERTAKE_NONE
@@ -1215,6 +1223,8 @@ class RearRadarTracker:
 
         if z_dist > cfg.overtake_max_distance:
             reason = f"d>{cfg.overtake_max_distance:.0f}m"
+        elif abs(x_screen) > cfg.overtake_max_lateral_offset:
+            reason = f"|x|>{cfg.overtake_max_lateral_offset:.1f}m"
         elif v_close < cfg.overtake_min_closing_speed:
             reason = f"vc<{cfg.overtake_min_closing_speed:.1f}"
         elif ttc > cfg.overtake_ttc:
@@ -1222,18 +1232,27 @@ class RearRadarTracker:
         elif threat < THREAT_CRITICAL and not is_faster:
             reason = "not_crit"
         else:
-            if x_pred <= -cfg.overtake_lateral_threshold and (
-                x_screen <= -cfg.overtake_min_offset or v_lat <= -cfg.overtake_lateral_speed
+            # Never fire LEFT if car is clearly on the RIGHT (+0.35m) or retreating back toward center (>5.5m behind)
+            retreating_l = z_dist > 5.5 and v_lat > 0.80
+            retreating_r = z_dist > 5.5 and v_lat < -0.80
+            if (
+                x_screen <= 0.35
+                and not retreating_l
+                and x_pred <= -cfg.overtake_lateral_threshold
+                and (x_screen <= -cfg.overtake_min_offset or v_lat <= -cfg.overtake_lateral_speed)
             ):
                 raw_dir = OVERTAKE_LEFT
                 reason = f"commit_L(xp={x_pred:+.2f})"
-            elif x_pred >= cfg.overtake_lateral_threshold and (
-                x_screen >= cfg.overtake_min_offset or v_lat >= cfg.overtake_lateral_speed
+            elif (
+                x_screen >= -0.35
+                and not retreating_r
+                and x_pred >= cfg.overtake_lateral_threshold
+                and (x_screen >= cfg.overtake_min_offset or v_lat >= cfg.overtake_lateral_speed)
             ):
                 raw_dir = OVERTAKE_RIGHT
                 reason = f"commit_R(xp={x_pred:+.2f})"
             else:
-                reason = f"center(xp={x_pred:+.2f})"
+                reason = f"center(x={x_screen:+.2f},xp={x_pred:+.2f})"
 
         # Debounce confirmation before firing a fresh overtake arrow (blocks 1-frame spikes)
         if raw_dir != OVERTAKE_NONE:
