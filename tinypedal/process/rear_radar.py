@@ -26,7 +26,9 @@ hysteresis, and multi-car threat logic can be unit-tested deterministically.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import asin, atan2, cos, degrees, exp, hypot, isfinite, radians, sin, tan
+import json
+from math import asin, atan, atan2, cos, degrees, exp, hypot, isfinite, radians, sin, tan
+import os
 from typing import Iterable, Mapping, Sequence, Tuple
 
 from ..calculation import circular_position_relative
@@ -92,16 +94,16 @@ IDENTITY_MAT3: Mat3 = (
 
 @dataclass(frozen=True)
 class RearCameraParams:
-    """Per-car rear-view camera intrinsics & mount extrinsics (calibrated to LMU virtual mirror)."""
+    """Per-car rear-view camera intrinsics & mount extrinsics (calibrated to LMU 64x14 baseline)."""
 
-    cam_hfov: float = 78.0          # Horizontal FOV in degrees (LMU virtual mirror ~78 deg)
+    cam_hfov: float = 38.0          # Horizontal FOV in degrees at LMU baseline (Width=64, Height=14)
     cam_vfov: float = 0.0           # Vertical FOV in degrees (0 = auto from HFOV & quad aspect)
     cam_pitch: float = -2.0         # Camera pitch in degrees (negative tilts downward)
-    cam_yaw: float = 4.0            # Camera yaw in degrees (positive shifts view left on display)
-    cam_offset_x: float = 0.25      # Camera local X offset (+left / driver side, meters)
+    cam_yaw: float = 1.5            # Camera yaw in degrees (positive shifts view left on display)
+    cam_offset_x: float = 0.0       # Camera local X offset (+left / driver side, meters)
     cam_offset_y: float = 1.0       # Camera local Y offset (+up from CG, meters)
     cam_offset_z: float = 0.50      # Virtual mirror optical Z offset (+rear from CG, meters)
-    horizon_offset: float = 0.07    # Vertical normalized shift on screen (-up / +down)
+    horizon_offset: float = 0.10    # Vertical normalized shift on screen (-up / +down)
     mirror_horizontal: bool = True  # Mirror left/right like a real rear-view camera display
     target_height_offset: float = 0.55  # Height above opponent CG to anchor pin (windshield/roof)
     opponent_half_length: float = 0.0   # Optical target Z offset toward opponent nose (0 = visual CG center)
@@ -111,19 +113,109 @@ class RearCameraParams:
     def from_profile(cls, profile: Mapping, mirror_horizontal: bool = True) -> RearCameraParams:
         """Build camera params from a car profile dict."""
         return cls(
-            cam_hfov=max(float(profile.get("cam_hfov", 78.0)), 10.0),
+            cam_hfov=max(float(profile.get("cam_hfov", 38.0)), 10.0),
             cam_vfov=max(float(profile.get("cam_vfov", 0.0)), 0.0),
             cam_pitch=float(profile.get("cam_pitch", -2.0)),
-            cam_yaw=float(profile.get("cam_yaw", 4.0)),
-            cam_offset_x=float(profile.get("cam_offset_x", 0.25)),
+            cam_yaw=float(profile.get("cam_yaw", 1.5)),
+            cam_offset_x=float(profile.get("cam_offset_x", 0.0)),
             cam_offset_y=float(profile.get("cam_offset_y", 1.0)),
             cam_offset_z=float(profile.get("cam_offset_z", 0.50)),
-            horizon_offset=float(profile.get("horizon_offset", 0.07)),
+            horizon_offset=float(profile.get("horizon_offset", 0.10)),
             mirror_horizontal=mirror_horizontal,
             target_height_offset=float(profile.get("target_height_offset", 0.55)),
             opponent_half_length=max(float(profile.get("opponent_half_length", 0.0)), 0.0),
             bumper_distance_offset=max(float(profile.get("bumper_distance_offset", 4.45)), 0.0),
         )
+
+
+def apply_lmu_mirror_compensation(
+    cam: RearCameraParams,
+    mirror_width: float,
+    mirror_height: float,
+    baseline_width: float = 64.0,
+    baseline_height: float = 14.0,
+    independent: bool = False,
+    monitor_aspect: float = 16.0 / 9.0,
+) -> RearCameraParams:
+    """Scale camera HFOV/VFOV from LMU baseline (64x14) to match current Rearview Width & Height."""
+    bw = max(baseline_width, 1.0)
+    bh = max(baseline_height, 1.0)
+    w = mirror_width if mirror_width > 0.0 else bw
+    h = mirror_height if mirror_height > 0.0 else bh
+
+    k_h = max(min(h / bh, 4.0), 0.25)
+    k_w = max(min(w / bw, 4.0), 0.25)
+
+    if abs(k_h - 1.0) < 1e-3 and abs(k_w - 1.0) < 1e-3:
+        return cam
+
+    aspect = max(monitor_aspect, 0.2)
+    tan_h0 = tan(radians(max(cam.cam_hfov, 10.0) * 0.5))
+    if cam.cam_vfov > 0.0:
+        tan_v0 = tan(radians(max(cam.cam_vfov, 5.0) * 0.5))
+    else:
+        tan_v0 = tan_h0 / aspect
+
+    tan_v_eff = tan_v0 * k_h
+    width_factor = k_w if (independent or abs(k_w - 1.0) > 0.01) else 1.0
+    tan_h_eff = tan_h0 * k_h * width_factor
+
+    eff_hfov = max(min(2.0 * degrees(atan(tan_h_eff)), 145.0), 15.0)
+    eff_vfov = max(min(2.0 * degrees(atan(tan_v_eff)), 120.0), 8.0)
+
+    return RearCameraParams(
+        cam_hfov=eff_hfov,
+        cam_vfov=eff_vfov,
+        cam_pitch=cam.cam_pitch,
+        cam_yaw=cam.cam_yaw,
+        cam_offset_x=cam.cam_offset_x,
+        cam_offset_y=cam.cam_offset_y,
+        cam_offset_z=cam.cam_offset_z,
+        horizon_offset=cam.horizon_offset,
+        mirror_horizontal=cam.mirror_horizontal,
+        target_height_offset=cam.target_height_offset,
+        opponent_half_length=cam.opponent_half_length,
+        bumper_distance_offset=cam.bumper_distance_offset,
+    )
+
+
+def read_lmu_mirror_settings(
+    user_data_dir: str, player_profile: str = "player"
+) -> Tuple[float, float, bool] | None:
+    """Read (Rearview Width, Rearview Height, Rearview Independent) from LMU Settings.JSON."""
+    candidates: list[str] = []
+    if player_profile:
+        if os.path.isabs(player_profile):
+            candidates.append(os.path.join(player_profile, "Settings.JSON"))
+            if player_profile.lower().endswith(".json"):
+                candidates.append(player_profile)
+        elif user_data_dir:
+            candidates.append(os.path.join(user_data_dir, player_profile, "Settings.JSON"))
+    if user_data_dir:
+        candidates.append(os.path.join(user_data_dir, "player", "Settings.JSON"))
+        candidates.append(os.path.join(user_data_dir, "Settings.JSON"))
+
+    for path in candidates:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fp:
+                data = json.load(fp)
+        except (OSError, ValueError):
+            continue
+
+        section = data.get("Graphic Options") if isinstance(data, dict) else None
+        if not isinstance(section, dict):
+            section = data if isinstance(data, dict) else {}
+
+        width = section.get("Rearview Width", section.get("Rearview_Width"))
+        height = section.get("Rearview Height", section.get("Rearview_Height"))
+        indep = section.get("Rearview Independent", section.get("Rearview_Independent", False))
+
+        if isinstance(width, (int, float)) and isinstance(height, (int, float)):
+            if width > 0 and height > 0:
+                return float(width), float(height), bool(indep)
+    return None
 
 
 @dataclass(frozen=True)
@@ -178,6 +270,7 @@ class RearRadarConfig:
     overtake_hold_time: float = 0.45          # seconds before overtake arrow clears
     hysteresis_margin: float = 0.15           # 15% deadband on de-escalation
     max_extrapolation_dt: float = 0.10        # cap netcode extrapolation (seconds)
+    projection_latency_lead: float = 0.035    # seconds lead compensation for shared-mem/DWM lag in turns
     teleport_reset_distance: float = 15.0     # reset filter on sudden warp/slot reuse
     mirror_horizontal: bool = True
 
@@ -225,6 +318,7 @@ class RearRadarConfig:
             hysteresis_hold_time=max(float(wcfg.get("threat_hold_time", 0.35)), 0.0),
             overtake_hold_time=max(float(wcfg.get("overtake_arrow_hold_time", 0.45)), 0.0),
             hysteresis_margin=max(float(wcfg.get("threat_hysteresis_margin", 0.15)), 0.0),
+            projection_latency_lead=max(min(float(wcfg.get("projection_latency_lead", 0.035)), 0.12), 0.0),
             mirror_horizontal=bool(wcfg.get("enable_mirror_horizontal", True)),
         )
 
@@ -950,30 +1044,41 @@ class RearRadarTracker:
             )
             rel_left, rel_up, rel_rear = mat3_t_mul_vec(plr_ori, dp_cam_world)
 
-            # Transform into virtual rear-mirror optical frame & project onto monitor
-            x_cam, y_cam, z_cam = local_to_camera_frame(rel_left, rel_up, rel_rear, camera)
-            u, v, in_fov = project_to_monitor(x_cam, y_cam, z_cam, camera, monitor_aspect)
-            if not in_fov:
-                state.last_time = now
-                state.last_pos = opp.pos_xyz
-                continue
-
             # True 3D relative velocity vector in player-local frame (chassis-relative, unskewed by cam_yaw)
             v_rel_world = (
                 opp_vel_world[0] - plr_vel_world[0],
                 opp_vel_world[1] - plr_vel_world[1],
                 opp_vel_world[2] - plr_vel_world[2],
             )
-            v_left, _v_up, v_rear = mat3_t_mul_vec(plr_ori, v_rel_world)
+            v_left, v_up, v_rear = mat3_t_mul_vec(plr_ori, v_rel_world)
 
             # Rotating-frame Coriolis term (omega_player x r_cg) cancels road curvature & yaw sweeps
             wx, wy, wz = player.local_rot
             om_sign = cfg.omega_compensation_sign
             cross_x = (wy * cg_rear - wz * cg_up) * om_sign
+            cross_y = (wz * cg_left - wx * cg_rear) * om_sign
             cross_z = (wx * cg_up - wy * cg_left) * om_sign
 
             v_left_corr = v_left - cross_x
+            v_up_corr = v_up - cross_y
             v_rear_corr = v_rear - cross_z
+
+            # Advance optical projection by latency lead (compensates shared-mem + Qt + DWM lag in fast corners)
+            lead_s = cfg.projection_latency_lead
+            if lead_s > 1e-4:
+                proj_left = rel_left + v_left_corr * lead_s
+                proj_up = rel_up + v_up_corr * lead_s
+                proj_rear = max(rel_rear + v_rear_corr * lead_s, 0.25)
+            else:
+                proj_left, proj_up, proj_rear = rel_left, rel_up, rel_rear
+
+            # Transform into virtual rear-mirror optical frame & project onto monitor
+            x_cam, y_cam, z_cam = local_to_camera_frame(proj_left, proj_up, proj_rear, camera)
+            u, v, in_fov = project_to_monitor(x_cam, y_cam, z_cam, camera, monitor_aspect)
+            if not in_fov:
+                state.last_time = now
+                state.last_pos = opp.pos_xyz
+                continue
 
             raw_v_close = -v_rear_corr  # positive = closing toward player's rear bumper
             raw_v_lat = -v_left if camera.mirror_horizontal else v_left

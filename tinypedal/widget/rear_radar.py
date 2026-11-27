@@ -93,6 +93,7 @@ from ..process.rear_radar import (
     RearRadarTracker,
     TrackedTarget,
     VehicleSample,
+    apply_lmu_mirror_compensation,
     apply_motion_to_quad,
     compute_monitor_aspect,
     compute_quad_homography,
@@ -100,6 +101,7 @@ from ..process.rear_radar import (
     is_convex_quad,
     local_to_camera_frame,
     project_to_monitor,
+    read_lmu_mirror_settings,
 )
 from ..setting.default_rear_radar import DEFAULT_QUAD, new_rear_radar_profile
 from ..userfile.rear_radar_log import RearRadarSessionRecorder, serialize_frame_record
@@ -510,6 +512,7 @@ class RearRadarDebugWindow(QWidget):
         motion: MotionCompensationState,
         fps: float,
         sim_time: float,
+        mirror_info: str = "",
     ) -> None:
         """Record any trigger transitions immediately and refresh UI at ~15Hz."""
         # Always detect critical / overtake / blind-spot trigger transitions (even between UI repaints)
@@ -562,8 +565,9 @@ class RearRadarDebugWindow(QWidget):
             return
         self._last_ui_refresh = now
 
+        mir_txt = f"  |  {mirror_info}" if mirror_info else ""
         self.lbl_header.setText(
-            f"Car: {model_name or '<none>'}  |  LatVel: {lat_vel_source}  |  "
+            f"Car: {model_name or '<none>'}  |  LatVel: {lat_vel_source}{mir_txt}  |  "
             f"YawRate: {frame.player_yaw_rate:+.3f} rad/s  |  "
             f"Blind L/R: {self._BLIND_NAME[bs.left_level]}/{self._BLIND_NAME[bs.right_level]}  |  "
             f"Rate: {fps:4.1f} Hz"
@@ -657,9 +661,21 @@ class Realtime(Overlay):
         # Active car model & profile state
         self._current_model: str = ""
         self._active_profile: dict[str, Any] | None = None
-        self._active_camera: RearCameraParams = RearCameraParams(
+        self._base_camera: RearCameraParams = RearCameraParams(
             mirror_horizontal=self._radar_cfg.mirror_horizontal
         )
+        self._active_camera: RearCameraParams = self._base_camera
+        self._lmu_mirror_enabled: bool = bool(self.wcfg["enable_lmu_mirror_size_compensation"])
+        self._lmu_mirror_base_w: float = max(float(self.wcfg["lmu_mirror_baseline_width"]), 1.0)
+        self._lmu_mirror_base_h: float = max(float(self.wcfg["lmu_mirror_baseline_height"]), 1.0)
+        self._lmu_mirror_override_w: float = max(float(self.wcfg["lmu_mirror_width"]), 0.0)
+        self._lmu_mirror_override_h: float = max(float(self.wcfg["lmu_mirror_height"]), 0.0)
+        self._lmu_mirror_detected: Tuple[float, float, bool] = (
+            self._lmu_mirror_base_w,
+            self._lmu_mirror_base_h,
+            False,
+        )
+        self._last_mirror_poll: float = -10.0
         self._screen_geom: QRect = QRect(0, 0, 1920, 1080)
         self._win_origin: Tuple[float, float] = (0.0, 0.0)
         self._screen_center_local: Tuple[float, float] = (960.0, 540.0)
@@ -1012,6 +1028,7 @@ class Realtime(Overlay):
                 self.update()
             return
 
+        self._refresh_lmu_mirror_settings(now)
         self._frame, sim_time = self._sample_and_track(now)
         self._rec_last_sim_t = sim_time
         self._apply_live_motion_transform()
@@ -1019,8 +1036,59 @@ class Realtime(Overlay):
         self.update()
         self._process_pending_bursts(now)
 
+    def _refresh_lmu_mirror_settings(self, now: float, force: bool = False) -> None:
+        """Read LMU Rearview Width/Height from Settings.JSON every ~2s (or use manual overrides)."""
+        if not self._lmu_mirror_enabled:
+            self._active_camera = self._base_camera
+            return
+
+        if force or (now - self._last_mirror_poll) >= 2.0:
+            self._last_mirror_poll = now
+            w = self._lmu_mirror_override_w
+            h = self._lmu_mirror_override_h
+            indep = False
+            if (w <= 0.0 or h <= 0.0) and api.name in (API.NAME_LMU, API.NAME_LMULEGACY):
+                try:
+                    shmm = getattr(api.read.vehicle, "shmm", None)
+                    paths = getattr(shmm, "lmuPaths", None)
+                    if paths is not None:
+                        ud = bytes(paths.userData).split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+                        pp = bytes(paths.playerProfile).split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+                        parsed = read_lmu_mirror_settings(ud, pp)
+                        if parsed is not None:
+                            det_w, det_h, det_indep = parsed
+                            if w <= 0.0:
+                                w = det_w
+                            if h <= 0.0:
+                                h = det_h
+                            indep = det_indep
+                except Exception:
+                    pass
+            if w <= 0.0:
+                w = self._lmu_mirror_base_w
+            if h <= 0.0:
+                h = self._lmu_mirror_base_h
+            self._lmu_mirror_detected = (w, h, indep)
+
+        mw, mh, mindep = self._lmu_mirror_detected
+        self._active_camera = apply_lmu_mirror_compensation(
+            self._base_camera,
+            mirror_width=mw,
+            mirror_height=mh,
+            baseline_width=self._lmu_mirror_base_w,
+            baseline_height=self._lmu_mirror_base_h,
+            independent=mindep,
+            monitor_aspect=self._monitor_aspect,
+        )
+
     def _push_debug_frame(self, sim_time: float) -> None:
         if self._debug_win is not None:
+            mw, mh, _ = self._lmu_mirror_detected
+            mir_info = (
+                f"Mir:{mw:.0f}x{mh:.0f}->{self._active_camera.cam_hfov:.1f}°"
+                if self._lmu_mirror_enabled
+                else f"HFOV:{self._active_camera.cam_hfov:.1f}°"
+            )
             self._debug_win.push_frame(
                 model_name=self._current_model,
                 lat_vel_source=self._radar_cfg.lateral_velocity_source,
@@ -1028,6 +1096,7 @@ class Realtime(Overlay):
                 motion=self._motion_state,
                 fps=self._ema_fps,
                 sim_time=sim_time,
+                mirror_info=mir_info,
             )
             if self._recorder.is_recording and (self._recorder.frame_count % 15 == 0):
                 self._debug_win.update_record_status(
@@ -1269,9 +1338,10 @@ class Realtime(Overlay):
         full_screen: bool,
     ) -> None:
         """Compute widget geometry, base local quad, homography, clip path, and cached flat sheets."""
-        self._active_camera = RearCameraParams.from_profile(
+        self._base_camera = RearCameraParams.from_profile(
             profile, mirror_horizontal=self._radar_cfg.mirror_horizontal
         )
+        self._active_camera = self._base_camera
         self._corner_radius = float(profile.get("corner_radius", 0.0))
 
         if full_screen:
@@ -1316,6 +1386,7 @@ class Realtime(Overlay):
         self._base_local_quad = [(px - win_x, py - win_y) for px, py in screen_quad]
         self._local_quad = list(self._base_local_quad)
         self._monitor_aspect = compute_monitor_aspect(self._base_local_quad)
+        self._refresh_lmu_mirror_settings(monotonic(), force=True)
         self._homography = compute_quad_homography(self._local_quad)
         self._clip_path = self._build_clip_path(self._local_quad, self._corner_radius)
         self._rebuild_flat_caches_if_needed()

@@ -33,6 +33,7 @@ from tinypedal.process.rear_radar import (
     RearRadarConfig,
     RearRadarTracker,
     VehicleSample,
+    apply_lmu_mirror_compensation,
     apply_motion_to_quad,
     compute_monitor_aspect,
     compute_quad_homography,
@@ -45,6 +46,7 @@ from tinypedal.process.rear_radar import (
     mat3_mul_vec,
     mat3_t_mul_vec,
     project_to_monitor,
+    read_lmu_mirror_settings,
 )
 from tinypedal.setting.default_rear_radar import (
     DEFAULT_QUAD,
@@ -177,6 +179,45 @@ class TestRearRadar3DMathAndHomography(unittest.TestCase):
 
         aspect = compute_monitor_aspect(quad)
         self.assertTrue(1.5 < aspect < 2.5)
+
+    def test_lmu_mirror_size_compensation_and_settings_reader(self):
+        base = RearCameraParams(cam_hfov=38.0, cam_vfov=0.0)
+        # Exact 64x14 baseline -> unchanged
+        same = apply_lmu_mirror_compensation(base, 64.0, 14.0, 64.0, 14.0, monitor_aspect=1.815)
+        self.assertAlmostEqual(same.cam_hfov, 38.0, places=4)
+
+        # Height 28 (double height, same width 64) -> widens HFOV to ~69 deg (matching Daytona/Spa!)
+        wide = apply_lmu_mirror_compensation(base, 64.0, 28.0, 64.0, 14.0, monitor_aspect=1.815)
+        self.assertTrue(66.0 < wide.cam_hfov < 74.0)
+        self.assertGreater(wide.cam_vfov, 38.0)
+
+        # Width 96, Height 11 -> wider horizontally than 38 deg, narrower vertically than 21 deg
+        stretched = apply_lmu_mirror_compensation(base, 96.0, 11.0, 64.0, 14.0, independent=True, monitor_aspect=1.815)
+        self.assertGreater(stretched.cam_hfov, 42.0)
+        self.assertLess(stretched.cam_vfov, 19.0)
+
+        # Parse LMU Settings.JSON safely
+        with tempfile.TemporaryDirectory() as tmpdir:
+            player_dir = os.path.join(tmpdir, "player")
+            os.makedirs(player_dir, exist_ok=True)
+            with open(os.path.join(player_dir, "Settings.JSON"), "w", encoding="utf-8") as fp:
+                fp.write('{"Graphic Options": {"Rearview Width": 64.0, "Rearview Height": 14.0, "Rearview Independent": true}}')
+            parsed = read_lmu_mirror_settings(tmpdir, "player")
+            self.assertEqual(parsed, (64.0, 14.0, True))
+
+    def test_projection_latency_lead_advances_marker_during_corner_yaw(self):
+        cam = RearCameraParams(cam_hfov=38.0, cam_yaw=0.0, cam_offset_x=0.0, cam_offset_z=0.5, horizon_offset=0.0)
+        plr = _make_vehicle(
+            slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0),
+            local_vel=(0.0, 0.0, -40.0), local_rot=(0.0, 0.45, 0.0), t=10.0,
+        )
+        opp = _make_vehicle(
+            slot_id=1, driver="Behind", pos=(0.0, 0.0, 16.0), local_vel=(0.0, 0.0, -40.0), t=10.0,
+        )
+        f_nolead = RearRadarTracker(RearRadarConfig(projection_latency_lead=0.0)).update(plr, [opp], cam, now_time=10.0)
+        f_lead = RearRadarTracker(RearRadarConfig(projection_latency_lead=0.04)).update(plr, [opp], cam, now_time=10.0)
+        # Turning right (wy > 0) swings dead-behind car toward RIGHT (higher u) -> lead predicts ahead!
+        self.assertGreater(f_lead.targets[0].u, f_nolead.targets[0].u + 0.015)
 
 
 class TestRearRadarTrackerStateMachine(unittest.TestCase):

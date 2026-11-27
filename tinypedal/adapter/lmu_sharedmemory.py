@@ -468,6 +468,11 @@ class LMUInfo:
         return self._shmm.data.generic
 
     @property
+    def lmuPaths(self) -> lmu_data.LMUPathData:
+        """LMU path data"""
+        return self._shmm.data.paths
+
+    @property
     def playerIndex(self) -> int:
         """Local player's scoring index"""
         return self._sync.player_scor_index
