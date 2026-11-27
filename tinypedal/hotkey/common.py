@@ -26,7 +26,43 @@ from itertools import chain
 from typing import Callable, Iterable, Mapping
 
 from ..constant import PLATFORM
+from .joystick import WinJoystickReader, decode_joy_code, is_joy_code
 from .keymap import KEYMAP
+
+
+class InputStateReader:
+    """Unified keyboard (GetAsyncKeyState) + steering wheel/joystick (winmm) reader."""
+
+    def __init__(self, key_fn: Callable[[int], int], joystick: WinJoystickReader) -> None:
+        self._key_fn = key_fn
+        self.joystick = joystick
+
+    def __call__(self, code: int) -> int:
+        if is_joy_code(code):
+            return 1 if self.joystick.is_pressed(code) else 0
+        return self._key_fn(code)
+
+    def poll_joysticks(self, key_codes: Iterable[int]) -> None:
+        """Poll only the unique joystick device IDs referenced by active bindings."""
+        joy_ids = {decode_joy_code(code)[0] for code in key_codes if is_joy_code(code)}
+        if joy_ids:
+            self.joystick.poll_devices(joy_ids)
+
+    def is_joy_rising_edge(self, key_codes: Iterable[int]) -> bool:
+        """Return True if any joystick code in key_codes transitioned OFF -> ON this tick."""
+        return any(self.joystick.is_just_pressed(code) for code in key_codes if is_joy_code(code))
+
+    def snapshot_joysticks(self) -> None:
+        """Record currently held wheel/joystick buttons so always-ON switches won't falsely trigger."""
+        self.joystick.snapshot_baseline()
+
+    def detect_new_joy_press(self) -> str:
+        """Poll all connected controllers and return canonical name of any freshly pressed button/POV."""
+        return self.joystick.detect_new_press_name()
+
+    def list_connected_joysticks(self) -> list[tuple[int, str]]:
+        """List connected Windows game controllers (steering wheels, button boxes, gamepads)."""
+        return self.joystick.list_connected_devices()
 
 
 def sort_key_codes(
@@ -60,21 +96,23 @@ def modifier_priority(key: str) -> int:
     return 0
 
 
-def get_key_state_function() -> Callable[[int], int]:
-    """Platform specific 'get key state' function"""
+def get_key_state_function() -> InputStateReader:
+    """Platform specific unified keyboard + steering wheel 'get key state' reader"""
     if PLATFORM.WINDOWS:
         from ctypes import windll
 
-        return windll.user32.GetAsyncKeyState
-    return _get_key_state_linux
+        return InputStateReader(windll.user32.GetAsyncKeyState, WinJoystickReader())
+    return InputStateReader(_get_key_state_linux, WinJoystickReader())
 
 
 def refresh_keystate(get_key_state: Callable[[int], int]) -> None:
-    """Refresh and clean up key state - Windows"""
+    """Refresh and clean up key & joystick state"""
     if PLATFORM.WINDOWS:
         _refresh_keystate_win(get_key_state)
     else:
         _refresh_keystate_linux(get_key_state)
+    if isinstance(get_key_state, InputStateReader):
+        get_key_state.snapshot_joysticks()
 
 
 def validate_hotkey(
@@ -130,8 +168,8 @@ def set_hotkey_win(
     key_general: Mapping[str, int] = KEYMAP.GENERAL,
     key_modifier: Mapping[str, int] = KEYMAP.MODIFIER,
 ) -> tuple[str, ...]:
-    """Set hotkey string"""
-    key_combo = [""] * 4  # Ctrl, Alt, Shift, Key
+    """Set hotkey string (supports keyboard keys, modifiers, and steering wheel / joystick buttons)"""
+    key_combo = [""] * 4  # Ctrl, Shift, Alt, Key/WheelButton
     # Key state: 0=off, 1=pressed, <1=down
     # Assign mod key
     for key, code in key_modifier.items():
@@ -140,8 +178,16 @@ def set_hotkey_win(
             key_combo[priority] = key
         else:  # remove if not pressed
             key_combo[priority] = ""
-    # Assign common key
+    # Check fresh steering wheel / joystick button or POV press first (rising-edge only!)
+    if isinstance(get_key_state, InputStateReader):
+        joy_key = get_key_state.detect_new_joy_press()
+        if joy_key:
+            key_combo[-1] = joy_key
+            return tuple(key_combo)
+    # Assign common keyboard key
     for key, code in key_general.items():
+        if is_joy_code(code):
+            continue
         if get_key_state(code) != 0:
             key_combo[-1] = key
             return tuple(key_combo)

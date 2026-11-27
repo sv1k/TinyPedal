@@ -47,10 +47,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install PySide6 psutil py2exe
 
-      - name: Run rear radar unit tests
+      - name: Run unit tests
         shell: bash
         run: |
-          python -m unittest tests/test_rear_radar.py -v
+          python -m unittest tests/test_rear_radar.py tests/test_joystick_hotkey.py -v
 
       - name: Build Windows executable
         shell: bash

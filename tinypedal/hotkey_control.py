@@ -25,7 +25,7 @@ from __future__ import annotations
 import logging
 import threading
 from itertools import chain
-from time import sleep
+from time import monotonic, sleep
 from typing import Callable, Iterable
 
 from . import app_signal, cfg
@@ -36,6 +36,7 @@ from .hotkey.common import (
     refresh_keystate,
     sort_key_codes,
 )
+from .hotkey.joystick import is_joy_code
 
 logger = logging.getLogger(__name__)
 
@@ -93,13 +94,30 @@ class HotkeyControl:
         get_key_state = get_key_state_function()
         refresh_keystate(get_key_state)
 
-        while not _event_wait(0.2):
+        has_joy_bindings = any(is_joy_code(code) for code in available_key_codes)
+        poll_interval = 0.04 if has_joy_bindings else 0.2
+        last_kbd_trigger = 0.0
+
+        while not _event_wait(poll_interval):
             # Close & disable if no commands
             if not available_commands:
                 break
+            if has_joy_bindings:
+                get_key_state.poll_joysticks(available_key_codes)
             # Run command
             detected_key_codes = tuple(_key for _key in available_key_codes if get_key_state(_key))
             if detected_key_codes in available_commands:
+                if any(is_joy_code(_key) for _key in detected_key_codes):
+                    # Fire wheel/joystick bindings strictly on rising edge (no double-trigger on hold)
+                    if not get_key_state.is_joy_rising_edge(detected_key_codes):
+                        continue
+                else:
+                    # Preserve 0.2s keyboard repeat guard even when polling faster for wheel buttons
+                    now = monotonic()
+                    if (now - last_kbd_trigger) < 0.2:
+                        continue
+                    last_kbd_trigger = now
+
                 hotkey_group = available_commands[detected_key_codes]
                 # Run command in main thread
                 for hotkey_name, hotkey_func in hotkey_group:

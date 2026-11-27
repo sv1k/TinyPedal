@@ -29,6 +29,7 @@ from types import MappingProxyType
 
 from ..constant import DATA, PLATFORM
 from ..decorator import constantclass
+from .joystick import joy_keymap_general
 
 
 def _win_keymap_modifier() -> dict[str, int]:
@@ -188,6 +189,7 @@ def _win_keymap_general() -> dict[str, int]:
         "\\": 220,
         "]": 221,
         "'": 222,
+        **joy_keymap_general(),
         # "gamepad_a": 195,
         # "gamepad_b": 196,
         # "gamepad_x": 197,

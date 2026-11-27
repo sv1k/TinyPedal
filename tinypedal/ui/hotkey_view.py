@@ -259,6 +259,12 @@ class ConfigHotkey(BaseDialog):
         self.hotkey_entry.setAlignment(Qt.AlignCenter)
         layout_main.addWidget(self.hotkey_entry)
 
+        # Connected steering wheel / game controller hint
+        self.label_devices = QLabel()
+        self.label_devices.setAlignment(Qt.AlignCenter)
+        self.label_devices.setWordWrap(True)
+        layout_main.addWidget(self.label_devices)
+
         # Preset selector
         if self.option_name in SHORTCUTS_PRESET:
             self.preset_selector = QComboBox()
@@ -282,8 +288,7 @@ class ConfigHotkey(BaseDialog):
         layout_main.addLayout(layout_button)
 
         self.setLayout(layout_main)
-        self.setMinimumWidth(UIScaler.size(21))
-        self.setFixedHeight(self.sizeHint().height())
+        self.setMinimumWidth(UIScaler.size(23))
 
         # Set update timer
         self._update_timer = QBasicTimer()
@@ -293,12 +298,21 @@ class ConfigHotkey(BaseDialog):
         refresh_keystate(self.get_key_state)
 
         if PLATFORM.WINDOWS:
-            self.text_placeholder = "Press a key or key combination"
+            self.text_placeholder = "Press a key or steering wheel button"
             self.update_text(format_hotkey_name(hotkey_name, self.text_placeholder, delimiter=" + "))
-            self._update_timer.start(200, self)
+            devices = self.get_key_state.list_connected_joysticks()
+            if devices:
+                dev_text = " • ".join(f"Joy{jid + 1}: {name}" for jid, name in devices[:4])
+                self.label_devices.setText(f"Detected: {dev_text}")
+            else:
+                self.label_devices.setText("No steering wheel / game controller detected")
+            self._update_timer.start(50, self)
         else:
             self.text_placeholder = "Hotkey not supported on Linux"
             self.update_text(self.text_placeholder)
+            self.label_devices.hide()
+
+        self.setFixedHeight(self.sizeHint().height())
 
     def timerEvent(self, event):
         """Monitor key press"""
