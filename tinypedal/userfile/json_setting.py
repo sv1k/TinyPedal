@@ -27,7 +27,7 @@ import json
 import logging
 import os
 import shutil
-from time import localtime, monotonic, sleep, strftime, time
+from time import monotonic, sleep, strftime, time
 from typing import Callable
 
 from ..constant import FILE
@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 def set_backup_timestamp(prefix: str = FILE.EXT_BACKUP, timestamp: bool = True) -> str:
     """Set backup timestamp"""
     if timestamp:
-        time_local = strftime("%Y-%m-%d-%H-%M-%S", localtime())
+        time_local = strftime("%Y-%m-%d-%H-%M-%S")
         time_millisecond = str(time() % 1)[2:8]  # keep 6 decimals
         time_stamp = f"-{time_local}-{time_millisecond}"
     else:
@@ -57,11 +57,11 @@ def copy_setting(dict_user: dict) -> dict:
 
 def load_setting_json_file(
     filename: str, filepath: str, dict_def: dict, file_info: str = "user preset",
-    validator: Callable[[dict, dict], dict] | None = None, max_attempts: int = 5,
+    validator: Callable[[dict, dict], bool] | None = None, max_attempts: int = 5,
 ) -> dict:
     """Load setting json file & verify"""
     filename_source = f"{filepath}{filename}"
-    # Start loading attempts
+    is_old_file = False
     attempts = max_attempts
     while attempts > 0:
         try:
@@ -69,7 +69,7 @@ def load_setting_json_file(
                 setting_user = json.load(jsonfile)
             # Verify & assign setting
             if callable(validator):
-                setting_user = validator(setting_user, dict_def)
+                is_old_file = validator(setting_user, dict_def)
             break
         except FileNotFoundError:
             logger.info("USERDATA: %s not found, fall back to default", filename)
@@ -81,8 +81,11 @@ def load_setting_json_file(
         sleep(0.05)
     else:
         logger.error("USERDATA: %s failed loading, fall back to default", filename)
-        create_backup_file(filename, filepath, set_backup_timestamp(), show_log=True)
+        is_old_file = True
         setting_user = copy_setting(dict_def)
+
+    if is_old_file:
+        create_backup_file(filename, filepath, set_backup_timestamp(), show_log=True)
 
     logger.info("USERDATA: %s loaded (%s)", filename, file_info)
     return setting_user
@@ -140,17 +143,11 @@ def save_json_file(
             json.dump(dict_user, jsonfile, indent=4)
 
 
-def verify_json_file(
-    dict_user: dict | None, filename: str, filepath: str, extension: str = ""
-) -> bool:
+def verify_json_file(dict_user: dict, filename: str, filepath: str, extension: str = "") -> bool:
     """Verify saved json file"""
     filename_source = f"{filepath}{filename}{extension}"
     try:
         with open(filename_source, "r", encoding="utf-8") as jsonfile:
-            # Check load only
-            if dict_user is None:
-                json.load(jsonfile)
-                return True
             # Compare saved data with loaded
             saved = json.dumps(json.load(jsonfile))
             loaded = json.dumps(dict_user)
@@ -160,6 +157,25 @@ def verify_json_file(
     except (AttributeError, TypeError, ValueError, OSError):
         logger.error("USERDATA: unable to verify %s", filename_source)
     return False
+
+
+def verify_json_version(filename: str, filepath: str, extension: str = "") -> str | None:
+    """Verify and check json file version"""
+    filename_source = f"{filepath}{filename}{extension}"
+    try:
+        with open(filename_source, "r", encoding="utf-8") as jsonfile:
+            dict_user = json.load(jsonfile)
+            preset_info = dict_user.get("preset")
+            if isinstance(preset_info, dict):
+                version = preset_info.get("version")
+                if isinstance(version, str):
+                    return version
+            return ""
+    except FileNotFoundError:
+        logger.error("USERDATA: not found %s", filename_source)
+    except (AttributeError, TypeError, ValueError, OSError):
+        logger.error("USERDATA: unable to verify %s", filename_source)
+    return None
 
 
 def copy_and_verify_file(filename_source: str, filename_copied: str) -> bool:
