@@ -77,9 +77,14 @@ from ..process.rear_radar import (
     BLIND_NONE,
     COLOR_MODE_CLASS_FILL,
     COLOR_MODE_PURE_THREAT,
+    MARKER_STYLE_CHEVRON,
+    MARKER_STYLE_TRIANGLE,
     OVERTAKE_LEFT,
     OVERTAKE_NONE,
     OVERTAKE_RIGHT,
+    SIDE_ARROW_NONE,
+    SIDE_ARROW_OVERTAKE,
+    SIDE_ARROW_SIDE_BY_SIDE,
     THREAT_CAUTION,
     THREAT_CRITICAL,
     THREAT_SAFE,
@@ -363,6 +368,7 @@ class RearRadarDebugWindow(QWidget):
     _THREAT_NAME = {THREAT_SAFE: "SAFE", THREAT_CAUTION: "CAUT", THREAT_CRITICAL: "CRIT"}
     _ARROW_NAME = {OVERTAKE_NONE: "NONE", OVERTAKE_LEFT: "LEFT", OVERTAKE_RIGHT: "RGHT"}
     _BLIND_NAME = {BLIND_NONE: "-", BLIND_NEARBY: "NEAR", BLIND_CRITICAL: "CRIT"}
+    _SIDE_ARROW_NAME = {SIDE_ARROW_NONE: "-", SIDE_ARROW_SIDE_BY_SIDE: "SIDE", SIDE_ARROW_OVERTAKE: "OVRT"}
 
     def __init__(
         self,
@@ -565,10 +571,12 @@ class RearRadarDebugWindow(QWidget):
             return
         self._last_ui_refresh = now
 
+        sa = frame.side_arrows
         mir_txt = f"  |  {mirror_info}" if mirror_info else ""
         self.lbl_header.setText(
             f"Car: {model_name or '<none>'}  |  LatVel: {lat_vel_source}{mir_txt}  |  "
             f"YawRate: {frame.player_yaw_rate:+.3f} rad/s  |  "
+            f"Arrows L/R: {self._SIDE_ARROW_NAME[sa.left_mode]}/{self._SIDE_ARROW_NAME[sa.right_mode]}  |  "
             f"Blind L/R: {self._BLIND_NAME[bs.left_level]}/{self._BLIND_NAME[bs.right_level]}  |  "
             f"Rate: {fps:4.1f} Hz"
         )
@@ -621,6 +629,7 @@ class Realtime(Overlay):
 
         # Visual style & LCD screen simulation config
         self._color_mode = str(self.wcfg["rear_radar_color_mode"])
+        self._marker_style = str(self.wcfg["rear_radar_marker_style"])
         self._color_safe = QColor(self.wcfg["safe_color"])
         self._color_caution = QColor(self.wcfg["caution_color"])
         self._color_critical = QColor(self.wcfg["critical_color"])
@@ -2071,27 +2080,16 @@ class Realtime(Overlay):
         stroke_scale: float = 1.0,
         lcd_buf_h: int = 0,
     ) -> None:
-        """Draw pips, blind-spot bars, tracked targets, and overtake arrow via map_pt."""
+        """Draw scale pips, tracked target markers, and unified CAS-M3 left/right side arrows."""
         frame = self._frame
 
         if self.wcfg["show_scale_pips"] and frame.targets:
             self._draw_scale_pips(painter, map_pt, frame.targets, stroke_scale)
 
-        if self.wcfg["show_blind_spot_indicator"]:
-            self._draw_blind_spot(painter, map_pt, frame, flash_on, stroke_scale)
-
         for target in frame.targets:
-            self._draw_target_marker(painter, map_pt, target, flash_on, stroke_scale, lcd_buf_h)
+            self._draw_target_marker(painter, map_pt, target, stroke_scale, lcd_buf_h)
 
-        if self.wcfg["show_overtake_arrow"] and frame.primary_overtake_dir != OVERTAKE_NONE:
-            self._draw_overtake_arrow(
-                painter,
-                map_pt,
-                frame.primary_overtake_dir,
-                frame.primary_overtake_class,
-                flash_on,
-                stroke_scale,
-            )
+        self._draw_side_arrows(painter, map_pt, frame, flash_on, stroke_scale)
 
     # ------------------------------------------------------------------
     # Shape & color helpers
@@ -2190,11 +2188,10 @@ class Realtime(Overlay):
         painter: QPainter,
         map_pt: Callable[[float, float], QPointF],
         target: TrackedTarget,
-        flash_on: bool,
         stroke_scale: float,
         lcd_buf_h: int,
     ) -> None:
-        """Draw Bosch CAS-M marker anchored to approaching car's projected headlights."""
+        """Draw Bosch CAS-M marker (Chevron or Triangle) anchored over the approaching car's roof."""
         is_primary = target.rank == 0
         aspect = max(self._monitor_aspect, 0.5)
         s = self._marker_scale * target.proximity_scale * (1.0 if is_primary else 0.80)
@@ -2210,8 +2207,6 @@ class Realtime(Overlay):
             border_col = self._color_outline
 
         opacity = 1.0 if is_primary else self._secondary_opacity
-        if target.threat_level == THREAT_CRITICAL and target.overtake_dir == OVERTAKE_NONE and not flash_on:
-            opacity *= 0.55
 
         painter.save()
         painter.setOpacity(opacity)
@@ -2223,9 +2218,6 @@ class Realtime(Overlay):
         v_pin = target.v
         v_body = target.display_v
 
-        pin_u = 0.017 * s
-        pin_v = pin_u * aspect
-
         show_badge = (
             self.wcfg["show_class_badge"]
             and self._color_mode != COLOR_MODE_PURE_THREAT
@@ -2233,52 +2225,41 @@ class Realtime(Overlay):
         )
         pin_fill = class_col if (show_badge and self._color_mode != COLOR_MODE_CLASS_FILL) else fill_col
 
-        if target.threat_level == THREAT_SAFE:
-            # Simple, authentic Bosch motorsport green diamond over approaching car
-            du = 0.036 * s
-            dv = du * aspect
-            vc = v_body - dv * 0.55
-            diamond = self._poly(map_pt, (
-                (u, vc - dv),
-                (u + du, vc),
-                (u, vc + dv),
-                (u - du, vc),
-            ))
+        if self._marker_style == MARKER_STYLE_TRIANGLE:
+            # Clean downward-pointing solid triangle hovering directly over the car roof
+            half_w = 0.044 * s
+            tri_h = 0.104 * s * aspect
+            v_apex = v_body
+            if v_pin - v_apex > 0.015:
+                painter.setPen(QPen(self._color_outline, max(pen_w * 0.9, 1.0), Qt.SolidLine, Qt.FlatCap))
+                painter.drawLine(map_pt(u, v_apex), map_pt(u, v_pin))
+
+            tri_uv = (
+                (u, v_apex),
+                (u + half_w, v_apex - tri_h),
+                (u - half_w, v_apex - tri_h),
+            )
             painter.setPen(pen_outline)
             painter.setBrush(QBrush(fill_col))
-            painter.drawPolygon(diamond)
+            painter.drawPolygon(self._poly(map_pt, tri_uv))
 
-            if show_badge and self._color_mode != COLOR_MODE_CLASS_FILL:
-                self._draw_class_tag(painter, map_pt, u, vc - dv - 0.028, class_alias, class_col, lcd_buf_h)
-
-        elif target.overtake_dir != OVERTAKE_NONE and self.wcfg["show_overtake_arrow"]:
-            # When horizontal red overtake arrow is active for this car, draw only its anchor pin
-            # (prevents redundant giant red V-chevron from colliding with the overtake arrow)
-            diamond_pin = self._poly(map_pt, (
-                (u, v_pin - pin_v * 1.25),
-                (u + pin_u * 1.25, v_pin),
-                (u, v_pin + pin_v * 1.25),
-                (u - pin_u * 1.25, v_pin),
-            ))
-            painter.setPen(QPen(self._color_outline, max(pen_w, 1.1)))
-            painter.setBrush(QBrush(fill_col))
-            painter.drawPolygon(diamond_pin)
             if show_badge and class_alias:
-                self._draw_class_tag(painter, map_pt, u, v_pin - pin_v * 2.2, class_alias, class_col, lcd_buf_h)
-
+                self._draw_class_tag(painter, map_pt, u, v_apex - tri_h - 0.026, class_alias, class_col, lcd_buf_h)
         else:
-            # Bold Bosch CAS-M V-chevron + vertical stem + headlight anchor diamond
-            half_w = 0.086 * s
-            tip_v = v_body - pin_v * 2.0
+            # Bosch CAS-M V-chevron + short vertical stem + compact roof anchor diamond
+            pin_u = 0.0075 * s
+            pin_v = pin_u * aspect
+            half_w = 0.072 * s
+            tip_v = v_body - pin_v * 3.8
             stem_top = map_pt(u, tip_v)
-            stem_bot = map_pt(u, v_pin - pin_v * 0.85)
+            stem_bot = map_pt(u, v_pin - pin_v)
 
-            painter.setPen(QPen(self._color_outline, max(pen_w * 1.1, 1.2), Qt.SolidLine, Qt.FlatCap))
+            painter.setPen(QPen(self._color_outline, max(pen_w * 0.95, 1.0), Qt.SolidLine, Qt.FlatCap))
             painter.drawLine(stem_top, stem_bot)
 
-            wing_drop = 0.080 * s * aspect
+            wing_drop = 0.064 * s * aspect
             wing_thick = 0.044 * s * aspect
-            notch_drop = 0.030 * s * aspect
+            notch_drop = 0.048 * s * aspect
             chevron_uv = (
                 (u, tip_v),
                 (u + half_w, tip_v - wing_drop),
@@ -2297,7 +2278,7 @@ class Realtime(Overlay):
                 (u, v_pin + pin_v),
                 (u - pin_u, v_pin),
             ))
-            painter.setPen(QPen(self._color_outline, max(pen_w * 0.9, 1.0)))
+            painter.setPen(QPen(self._color_outline, max(pen_w * 0.85, 1.0)))
             painter.setBrush(QBrush(pin_fill))
             painter.drawPolygon(diamond_pin)
 
@@ -2355,66 +2336,7 @@ class Realtime(Overlay):
         painter.drawText(rect, Qt.AlignCenter, alias)
         painter.restore()
 
-    def _draw_overtake_arrow(
-        self,
-        painter: QPainter,
-        map_pt: Callable[[float, float], QPointF],
-        direction: int,
-        class_name: str,
-        flash_on: bool,
-        stroke_scale: float,
-    ) -> None:
-        """Draw bold horizontal directional red overtake arrow."""
-        if not flash_on and self._flash_enabled:
-            return
-
-        s = self._overtake_scale
-        v_mid = 0.25
-        half_shaft = 0.028 * s
-        half_head = 0.092 * s
-        head_len = 0.115 * s
-
-        if direction == OVERTAKE_LEFT:
-            tip_u = 0.075
-            tail_u = min(0.075 + 0.40 * s, 0.54)
-            neck_u = tip_u + head_len
-            arrow_uv = (
-                (tip_u, v_mid),
-                (neck_u, v_mid - half_head),
-                (neck_u, v_mid - half_shaft),
-                (tail_u, v_mid - half_shaft),
-                (tail_u, v_mid + half_shaft),
-                (neck_u, v_mid + half_shaft),
-                (neck_u, v_mid + half_head),
-            )
-        else:
-            tip_u = 0.925
-            tail_u = max(0.925 - 0.40 * s, 0.46)
-            neck_u = tip_u - head_len
-            arrow_uv = (
-                (tip_u, v_mid),
-                (neck_u, v_mid - half_head),
-                (neck_u, v_mid - half_shaft),
-                (tail_u, v_mid - half_shaft),
-                (tail_u, v_mid + half_shaft),
-                (neck_u, v_mid + half_shaft),
-                (neck_u, v_mid + half_head),
-            )
-
-        painter.save()
-        fill_col = self._color_overtake
-        border_col = self._color_outline
-        if self._color_mode == COLOR_MODE_CLASS_FILL and class_name:
-            fill_col, _ = self._class_style(class_name)
-            border_col = self._color_overtake
-
-        pen = QPen(border_col, max(self._outline_width * 1.05 * stroke_scale, 1.1), Qt.SolidLine, Qt.FlatCap, Qt.MiterJoin)
-        painter.setPen(pen)
-        painter.setBrush(QBrush(fill_col))
-        painter.drawPolygon(self._poly(map_pt, arrow_uv))
-        painter.restore()
-
-    def _draw_blind_spot(
+    def _draw_side_arrows(
         self,
         painter: QPainter,
         map_pt: Callable[[float, float], QPointF],
@@ -2422,51 +2344,82 @@ class Realtime(Overlay):
         flash_on: bool,
         stroke_scale: float,
     ) -> None:
-        """Draw left/right side-by-side blind-spot edge bars + corner blocks."""
-        bs = frame.blind_spot
-        if bs.left_level == BLIND_NONE and bs.right_level == BLIND_NONE:
+        """Draw unified Bosch CAS-M3 left/right arrows (flashing = overtake, steady = side-by-side, supports 3-wide)."""
+        sa = frame.side_arrows
+        if sa.left_mode == SIDE_ARROW_NONE and sa.right_mode == SIDE_ARROW_NONE:
             return
 
-        painter.save()
-        pen = QPen(self._color_outline, max(self._outline_width * 0.8 * stroke_scale, 1.0))
+        show_overtake = bool(self.wcfg["show_overtake_arrow"])
+        show_blind = bool(self.wcfg["show_blind_spot_indicator"])
+        if not show_overtake and not show_blind:
+            return
 
-        for side, level in ((-1, bs.left_level), (1, bs.right_level)):
-            if level == BLIND_NONE:
+        s = self._overtake_scale
+        v_mid = 0.21
+        half_shaft = 0.026 * s
+        half_head = 0.084 * s
+        head_len = 0.105 * s
+
+        sides = (
+            (OVERTAKE_LEFT, sa.left_mode, sa.left_blind_level, sa.left_class),
+            (OVERTAKE_RIGHT, sa.right_mode, sa.right_blind_level, sa.right_class),
+        )
+
+        for direction, mode, blind_level, class_name in sides:
+            if mode == SIDE_ARROW_NONE:
                 continue
-            is_crit = level == BLIND_CRITICAL
-            if is_crit and self._flash_enabled and not flash_on:
-                painter.setOpacity(0.45)
+
+            if mode == SIDE_ARROW_OVERTAKE:
+                if not show_overtake:
+                    if blind_level != BLIND_NONE and show_blind:
+                        mode = SIDE_ARROW_SIDE_BY_SIDE
+                    else:
+                        continue
+            elif not show_blind:
+                continue
+
+            # Flashing for active overtake, solid/steady for side-by-side
+            if mode == SIDE_ARROW_OVERTAKE and self._flash_enabled and not flash_on:
+                continue
+
+            if direction == OVERTAKE_LEFT:
+                tip_u = 0.065
+                tail_u = min(0.065 + 0.34 * s, 0.44)
+                neck_u = min(tip_u + head_len, tail_u - 0.04)
             else:
-                painter.setOpacity(0.92)
-            col = self._color_blind_critical if is_crit else self._color_blind_nearby
+                tip_u = 0.935
+                tail_u = max(0.935 - 0.34 * s, 0.56)
+                neck_u = max(tip_u - head_len, tail_u + 0.04)
+
+            arrow_uv = (
+                (tip_u, v_mid),
+                (neck_u, v_mid - half_head),
+                (neck_u, v_mid - half_shaft),
+                (tail_u, v_mid - half_shaft),
+                (tail_u, v_mid + half_shaft),
+                (neck_u, v_mid + half_shaft),
+                (neck_u, v_mid + half_head),
+            )
+
+            if mode == SIDE_ARROW_OVERTAKE:
+                base_col = self._color_overtake
+            elif blind_level == BLIND_CRITICAL:
+                base_col = self._color_blind_critical
+            else:
+                base_col = self._color_blind_nearby
+
+            fill_col = base_col
+            border_col = self._color_outline
+            if self._color_mode == COLOR_MODE_CLASS_FILL and class_name:
+                fill_col, _ = self._class_style(class_name)
+                border_col = base_col
+
+            painter.save()
+            pen = QPen(border_col, max(self._outline_width * 1.05 * stroke_scale, 1.1), Qt.SolidLine, Qt.FlatCap, Qt.MiterJoin)
             painter.setPen(pen)
-            painter.setBrush(QBrush(col))
-
-            bar_w = 0.048 if is_crit else 0.036
-            if side < 0:
-                u0, u1 = 0.0, bar_w
-                corner_u0, corner_u1 = 0.0, 0.085
-            else:
-                u0, u1 = 1.0 - bar_w, 1.0
-                corner_u0, corner_u1 = 0.915, 1.0
-
-            bar_poly = self._poly(map_pt, (
-                (u0, 0.14),
-                (u1, 0.14),
-                (u1, 0.86),
-                (u0, 0.86),
-            ))
-            painter.drawPolygon(bar_poly)
-
-            corner_poly = self._poly(map_pt, (
-                (corner_u0, 0.84),
-                (corner_u1, 0.84),
-                (corner_u1, 1.0),
-                (corner_u0, 1.0),
-            ))
-            painter.drawPolygon(corner_poly)
-
-        painter.restore()
+            painter.setBrush(QBrush(fill_col))
+            painter.drawPolygon(self._poly(map_pt, arrow_uv))
+            painter.restore()
 
     # ------------------------------------------------------------------
     # Calibration Grid & Corner Handle Drawing

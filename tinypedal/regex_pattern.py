@@ -82,6 +82,8 @@ CFG_TARGET_LAPTIME = "target_laptime"
 CFG_TEXT_ALIGNMENT = "text_alignment"
 CFG_MULTIMEDIA_PLUGIN = "multimedia_plugin"
 CFG_REAR_RADAR_COLOR_MODE = "rear_radar_color_mode"
+CFG_REAR_RADAR_MARKER_STYLE = "rear_radar_marker_style"
+CFG_REAR_RADAR_THREAT_MODE = "rear_radar_threat_mode"
 CFG_REAR_RADAR_LAT_VEL_SOURCE = "rear_radar_lateral_velocity_source"
 CFG_STATS_CLASSIFICATION = "vehicle_classification"
 CFG_WINDOW_COLOR_THEME = "window_color_theme"
@@ -242,6 +244,14 @@ CHOICE_COMMON = MappingProxyType({
         "Threat + Class Badge",
         "Threat Only",
         "Class Fill + Threat Border",
+    ),
+    CFG_REAR_RADAR_MARKER_STYLE: (
+        "Chevron",
+        "Triangle",
+    ),
+    CFG_REAR_RADAR_THREAT_MODE: (
+        "Speed Delta",
+        "Distance & TTC",
     ),
     CFG_REAR_RADAR_LAT_VEL_SOURCE: (
         "Coriolis Corrected",

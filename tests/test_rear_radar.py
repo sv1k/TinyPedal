@@ -20,11 +20,18 @@ from tinypedal.process.rear_radar import (
     BLIND_NEARBY,
     BLIND_NONE,
     IDENTITY_MAT3,
+    MARKER_STYLE_CHEVRON,
+    MARKER_STYLE_TRIANGLE,
     OVERTAKE_LEFT,
     OVERTAKE_NONE,
     OVERTAKE_RIGHT,
+    SIDE_ARROW_NONE,
+    SIDE_ARROW_OVERTAKE,
+    SIDE_ARROW_SIDE_BY_SIDE,
     THREAT_CAUTION,
     THREAT_CRITICAL,
+    THREAT_MODE_DISTANCE_TTC,
+    THREAT_MODE_SPEED_DELTA,
     THREAT_SAFE,
     CockpitMotionCompensator,
     MotionCompensationConfig,
@@ -239,28 +246,39 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         )
 
     def test_front_bumper_distance_and_safe_caution_critical_progression(self):
-        tracker = RearRadarTracker(self.cfg)
+        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, threat_mode=THREAT_MODE_SPEED_DELTA)
+        tracker = RearRadarTracker(cfg)
         plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
 
-        # Opponent CG at z=+44m -> camera is at +2m, opp front bumper at +42m -> distance = 40.0m
-        # Same speed -> not closing -> THREAT_SAFE (Green)
-        opp_safe = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 44.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
+        # Opponent CG at z=+44m -> bumper_distance_offset=4.0m -> distance = 40.0m
+        # +9.0 km/h (+2.5 m/s) < 10 km/h -> THREAT_SAFE (Green)
+        opp_safe = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 44.0), local_vel=(0.0, 0.0, -52.5), t=10.0)
         frame = tracker.update(plr, [opp_safe], self.cam, now_time=10.0)
         self.assertEqual(len(frame.targets), 1)
         t0 = frame.targets[0]
         self.assertAlmostEqual(t0.distance, 40.0, places=3)
         self.assertEqual(t0.threat_level, THREAT_SAFE)
-        self.assertFalse(math.isfinite(t0.ttc))
 
-        # Closing at +15 m/s from 40m -> TTC = 2.67s <= 3.5s -> THREAT_CAUTION (Yellow)
-        opp_caut = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 44.0), local_vel=(0.0, 0.0, -65.0), t=10.5)
+        # +14.4 km/h (+4.0 m/s) in [10..19.9 km/h] -> THREAT_CAUTION (Yellow)
+        opp_caut = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 44.0), local_vel=(0.0, 0.0, -54.0), t=10.5)
         frame = tracker.update(plr, [opp_caut], self.cam, now_time=10.5)
         self.assertEqual(frame.targets[0].threat_level, THREAT_CAUTION)
 
-        # Closing rapidly at +20 m/s from 18m -> TTC = 0.9s <= 1.5s -> THREAT_CRITICAL (Red)
-        opp_crit = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 22.0), local_vel=(0.0, 0.0, -70.0), t=11.0)
-        frame = tracker.update(plr, [opp_crit], self.cam, now_time=11.0)
+        # +19.4 km/h (+5.4 m/s) still < 20 km/h -> THREAT_CAUTION (Yellow)
+        opp_caut_hi = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 38.0), local_vel=(0.0, 0.0, -55.4), t=11.0)
+        frame = tracker.update(plr, [opp_caut_hi], self.cam, now_time=11.0)
+        self.assertEqual(frame.targets[0].threat_level, THREAT_CAUTION)
+
+        # +21.6 km/h (+6.0 m/s) >= 20 km/h -> THREAT_CRITICAL (Red)
+        opp_crit = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 32.0), local_vel=(0.0, 0.0, -56.0), t=11.5)
+        frame = tracker.update(plr, [opp_crit], self.cam, now_time=11.5)
         self.assertEqual(frame.targets[0].threat_level, THREAT_CRITICAL)
+
+        # Distance & TTC optional mode still behaves as expected
+        tracker_ttc = RearRadarTracker(RearRadarConfig(velocity_smoothing_tau=0.0, threat_mode=THREAT_MODE_DISTANCE_TTC))
+        opp_ttc_caut = _make_vehicle(slot_id=2, driver="Opp2", pos=(0.0, 0.0, 44.0), local_vel=(0.0, 0.0, -65.0), t=10.0)
+        f_ttc = tracker_ttc.update(plr, [opp_ttc_caut], self.cam, now_time=10.0)
+        self.assertEqual(f_ttc.targets[0].threat_level, THREAT_CAUTION)
 
     def test_hysteresis_prevents_flicker_on_deescalation(self):
         cfg = RearRadarConfig(hysteresis_hold_time=0.40, velocity_smoothing_tau=0.0)
@@ -350,8 +368,8 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         frame = tracker.update(plr, [opp], self.cam, now_time=10.0)
         self.assertEqual(len(frame.targets), 1)
         t0 = frame.targets[0]
-        # Close proximity shows Yellow caution, NOT Critical Red or Overtake Arrow
-        self.assertEqual(t0.threat_level, THREAT_CAUTION)
+        # Matched speed (0 km/h delta < 10 km/h) -> Green safe, NO Overtake Arrow
+        self.assertEqual(t0.threat_level, THREAT_SAFE)
         self.assertEqual(t0.overtake_dir, OVERTAKE_NONE)
         self.assertEqual(frame.primary_overtake_dir, OVERTAKE_NONE)
         self.assertIn("vc<", t0.overtake_reason)
@@ -421,12 +439,78 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=10.0)
         # Car directly alongside on player's LEFT (+X=2.1m, z=0.0m -> invisible to rear cam!)
         opp_side_left = _make_vehicle(slot_id=5, driver="SideLeft", pos=(2.1, 0.0, 0.0), t=10.0)
-        # Car alongside on player's RIGHT (-X=-3.5m -> nearby amber blind spot)
+        # Car alongside on player's RIGHT (-X=-3.5m -> nearby steady side arrow)
         opp_side_right = _make_vehicle(slot_id=6, driver="SideRight", pos=(-3.5, 0.0, -1.0), t=10.0)
 
         frame = tracker.update(plr, [opp_side_left, opp_side_right], self.cam, now_time=10.0)
         self.assertEqual(frame.blind_spot.left_level, BLIND_CRITICAL)
         self.assertEqual(frame.blind_spot.right_level, BLIND_NEARBY)
+        # Unified CAS-M3 3-wide: BOTH left and right steady side-by-side arrows active simultaneously!
+        self.assertEqual(frame.side_arrows.left_mode, SIDE_ARROW_SIDE_BY_SIDE)
+        self.assertEqual(frame.side_arrows.right_mode, SIDE_ARROW_SIDE_BY_SIDE)
+
+    def test_three_wide_simultaneous_overtake_and_side_by_side_arrows(self):
+        """3-wide: car overtaking on LEFT (flashing) + car side-by-side on RIGHT (steady) show both arrows."""
+        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0)
+        tracker = RearRadarTracker(cfg)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
+        opp_diver_left = _make_vehicle(
+            slot_id=31, driver="DiverLeft", pos=(1.3, 0.0, 16.0), local_vel=(1.2, 0.0, -64.0), t=10.0
+        )
+        opp_alongside_right = _make_vehicle(
+            slot_id=32, driver="RightSide", pos=(-2.4, 0.0, 0.5), local_vel=(0.0, 0.0, -50.0), t=10.0
+        )
+        frame = tracker.update(plr, [opp_diver_left, opp_alongside_right], self.cam, now_time=10.0)
+        self.assertEqual(frame.side_arrows.left_mode, SIDE_ARROW_OVERTAKE)
+        self.assertEqual(frame.side_arrows.right_mode, SIDE_ARROW_SIDE_BY_SIDE)
+
+        # Car drafting straight behind rear bumper (|x|=0.5m, cg_rear=4.8m) must NOT falsely trigger side-by-side
+        tracker_draft = RearRadarTracker(cfg)
+        opp_draft = _make_vehicle(slot_id=33, driver="Draft", pos=(0.5, 0.0, 4.8), local_vel=(0.0, 0.0, -50.0), t=10.0)
+        f_draft = tracker_draft.update(plr, [opp_draft], self.cam, now_time=10.0)
+        self.assertEqual(f_draft.side_arrows.left_mode, SIDE_ARROW_NONE)
+        self.assertEqual(f_draft.side_arrows.right_mode, SIDE_ARROW_NONE)
+
+    def test_switcheroo_immediately_cancels_old_side_and_flips_to_new_side(self):
+        """Opponent sets up RIGHT then sweeps hard LEFT: RIGHT arrow clears immediately and flips to LEFT."""
+        cfg = RearRadarConfig(
+            velocity_smoothing_tau=0.0,
+            overtake_confirm_time=0.12,
+            overtake_hold_time=0.45,
+            lateral_velocity_source="Coriolis Corrected",
+        )
+        tracker = RearRadarTracker(cfg)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
+
+        # Phase 1: Opponent sets up on RIGHT (-X=-1.6m -> screen +1.6m) closing at +10 m/s
+        for dt in (0.0, 0.08, 0.16):
+            opp_r = _make_vehicle(
+                slot_id=40, driver="Switcheroo", pos=(-1.6, 0.0, 16.0 - 10.0 * dt),
+                local_vel=(-0.5, 0.0, -60.0), t=10.0 + dt,
+            )
+            f = tracker.update(plr, [opp_r], self.cam, now_time=10.0 + dt)
+        self.assertEqual(f.side_arrows.right_mode, SIDE_ARROW_OVERTAKE)
+        self.assertEqual(f.primary_overtake_dir, OVERTAKE_RIGHT)
+
+        # Phase 2: Immediately starts sweeping hard LEFT (vx_left=+2.8 -> v_lat=-2.8 m/s) while still at +1.1m right!
+        # Old RIGHT arrow MUST cancel immediately (NOT stay stuck for 0.45s hold!)
+        opp_sweep1 = _make_vehicle(
+            slot_id=40, driver="Switcheroo", pos=(-1.1, 0.0, 13.5),
+            local_vel=(2.8, 0.0, -60.0), t=10.22,
+        )
+        f_sweep1 = tracker.update(plr, [opp_sweep1], self.cam, now_time=10.22)
+        self.assertNotEqual(f_sweep1.primary_overtake_dir, OVERTAKE_RIGHT)
+        self.assertEqual(f_sweep1.side_arrows.right_mode, SIDE_ARROW_NONE)
+
+        # Phase 3: Continues sweeping across centerline to LEFT -> LEFT overtake arrow fires cleanly!
+        opp_sweep2 = _make_vehicle(
+            slot_id=40, driver="Switcheroo", pos=(-0.4, 0.0, 12.2),
+            local_vel=(2.8, 0.0, -60.0), t=10.35,
+        )
+        f_sweep2 = tracker.update(plr, [opp_sweep2], self.cam, now_time=10.35)
+        self.assertEqual(f_sweep2.primary_overtake_dir, OVERTAKE_LEFT)
+        self.assertEqual(f_sweep2.side_arrows.left_mode, SIDE_ARROW_OVERTAKE)
+        self.assertEqual(f_sweep2.side_arrows.right_mode, SIDE_ARROW_NONE)
 
     def test_hairpin_ghost_and_pit_garage_filtering(self):
         tracker = RearRadarTracker(self.cfg)

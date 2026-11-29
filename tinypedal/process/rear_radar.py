@@ -51,10 +51,23 @@ BLIND_NONE = 0
 BLIND_NEARBY = 1
 BLIND_CRITICAL = 2
 
+# Unified CAS-M3 side arrow modes (per side: left & right independently)
+SIDE_ARROW_NONE = 0
+SIDE_ARROW_SIDE_BY_SIDE = 1  # Steady arrow: car closely alongside (blind spot / overlap)
+SIDE_ARROW_OVERTAKE = 2      # Flashing arrow: car behind actively committing to overtake
+
 # Color modes
 COLOR_MODE_THREAT_CLASS_BADGE = "Threat + Class Badge"
 COLOR_MODE_PURE_THREAT = "Threat Only"
 COLOR_MODE_CLASS_FILL = "Class Fill + Threat Border"
+
+# Marker geometry styles
+MARKER_STYLE_CHEVRON = "Chevron"
+MARKER_STYLE_TRIANGLE = "Triangle"
+
+# Threat color classification modes
+THREAT_MODE_SPEED_DELTA = "Speed Delta"
+THREAT_MODE_DISTANCE_TTC = "Distance & TTC"
 
 # Lateral velocity calculation modes
 LAT_VEL_CORIOLIS = "Coriolis Corrected"
@@ -230,6 +243,9 @@ class RearRadarConfig:
     ttc_scale_max: float = 3.0
 
     # Threat thresholds
+    threat_mode: str = THREAT_MODE_SPEED_DELTA
+    caution_closing_speed_kph: float = 10.0    # Yellow at >= 10 km/h delta (Green < 10 km/h)
+    critical_closing_speed_kph: float = 20.0   # Red at >= 20 km/h delta (Yellow 10..19.9 km/h)
     caution_distance: float = 22.0
     caution_proximity_distance: float = 12.0   # yellow even at matched speed when very close
     critical_distance: float = 10.0
@@ -242,23 +258,25 @@ class RearRadarConfig:
 
     # Overtake / dive-bomb prediction
     overtake_max_distance: float = 32.0
-    overtake_ttc: float = 2.0
+    overtake_ttc: float = 1.65
     overtake_min_closing_speed: float = 2.8   # m/s (~10 km/h) minimum closing speed for dive arrow
     overtake_confirm_time: float = 0.18       # seconds sustained lateral commit before firing arrow
     overtake_prediction_time: float = 0.95    # seconds linear lateral lookahead (damped in corners)
     overtake_lateral_threshold: float = 0.95  # meters from centerline at t_pred
     overtake_max_lateral_offset: float = 5.5  # max |x| corridor (blocks wide hairpin/chicane cars)
     overtake_lateral_speed: float = 0.50      # m/s lateral speed supporting commit
+    overtake_switcheroo_speed: float = 1.40   # m/s lateral sweep speed across center for switcheroo
     overtake_min_offset: float = 0.45         # meters immediate lateral offset supporting commit
     lateral_velocity_source: str = LAT_VEL_FINITE_DIFF
     omega_compensation_sign: float = 1.0      # +1 standard right-hand, -1 inverted, 0 disabled
 
     # Blind-spot / side-by-side overlap zone (meters, CG-to-CG)
     blind_spot_ahead_distance: float = 4.8
-    blind_spot_behind_distance: float = 3.2
+    blind_spot_behind_distance: float = 5.0
     blind_spot_side_range: float = 4.5
     blind_spot_critical_side: float = 2.8
-    blind_spot_min_side: float = 0.5
+    blind_spot_min_side: float = 1.1
+    blind_spot_hold_time: float = 0.20
 
     # Filtering, smoothing, hysteresis, multi-car caps
     max_tracked_vehicles: int = 3
@@ -286,6 +304,9 @@ class RearRadarConfig:
             min_detection_distance=max(float(wcfg.get("minimum_detection_distance", 0.25)), 0.05),
             distance_scale_max=max(float(wcfg.get("distance_scale_maximum", 80.0)), 10.0),
             ttc_scale_max=max(float(wcfg.get("ttc_scale_maximum", 3.0)), 0.5),
+            threat_mode=str(wcfg.get("rear_radar_threat_mode", THREAT_MODE_SPEED_DELTA)),
+            caution_closing_speed_kph=max(float(wcfg.get("caution_closing_speed_kph", 10.0)), 0.5),
+            critical_closing_speed_kph=max(float(wcfg.get("critical_closing_speed_kph", 20.0)), 1.0),
             caution_distance=max(float(wcfg.get("caution_distance_threshold", 22.0)), 1.0),
             caution_proximity_distance=max(float(wcfg.get("caution_proximity_distance", 12.0)), 0.5),
             critical_distance=max(float(wcfg.get("critical_distance_threshold", 10.0)), 0.5),
@@ -296,20 +317,22 @@ class RearRadarConfig:
             critical_ttc=max(float(wcfg.get("critical_ttc_threshold", 1.5)), 0.1),
             min_closing_speed=max(float(wcfg.get("minimum_closing_speed", 0.5)), 0.05),
             overtake_max_distance=max(float(wcfg.get("overtake_maximum_distance", 32.0)), 5.0),
-            overtake_ttc=max(float(wcfg.get("overtake_ttc_threshold", 2.0)), 0.2),
+            overtake_ttc=max(float(wcfg.get("overtake_ttc_threshold", 1.65)), 0.2),
             overtake_min_closing_speed=max(float(wcfg.get("overtake_minimum_closing_speed", 2.8)), 0.0),
             overtake_confirm_time=max(float(wcfg.get("overtake_confirm_time", 0.18)), 0.0),
             overtake_prediction_time=max(float(wcfg.get("overtake_prediction_time", 0.95)), 0.2),
             overtake_lateral_threshold=max(float(wcfg.get("overtake_lateral_threshold", 0.95)), 0.2),
             overtake_max_lateral_offset=max(float(wcfg.get("overtake_maximum_lateral_offset", 5.5)), 1.5),
             overtake_lateral_speed=max(float(wcfg.get("overtake_lateral_speed_threshold", 0.5)), 0.05),
+            overtake_switcheroo_speed=max(float(wcfg.get("overtake_switcheroo_lateral_speed", 1.4)), 0.2),
             overtake_min_offset=max(float(wcfg.get("overtake_minimum_lateral_offset", 0.45)), 0.05),
             lateral_velocity_source=str(wcfg.get("rear_radar_lateral_velocity_source", LAT_VEL_FINITE_DIFF)),
             omega_compensation_sign=float(wcfg.get("coriolis_compensation_sign", 1.0)),
             blind_spot_ahead_distance=max(float(wcfg.get("blind_spot_ahead_distance", 4.8)), 0.5),
-            blind_spot_behind_distance=max(float(wcfg.get("blind_spot_behind_distance", 3.2)), 0.5),
+            blind_spot_behind_distance=max(float(wcfg.get("blind_spot_behind_distance", 5.0)), 0.5),
             blind_spot_side_range=max(float(wcfg.get("blind_spot_side_range", 4.5)), 1.0),
             blind_spot_critical_side=max(float(wcfg.get("blind_spot_critical_side_range", 2.8)), 0.5),
+            blind_spot_min_side=max(float(wcfg.get("blind_spot_minimum_side_range", 1.1)), 0.2),
             max_tracked_vehicles=max(int(wcfg.get("maximum_tracked_vehicles", 3)), 1),
             ignore_pit_lane_vehicles=bool(wcfg.get("enable_ignore_pit_lane_vehicles", True)),
             hairpin_track_distance_multiplier=max(float(wcfg.get("hairpin_filter_distance_multiplier", 1.8)), 1.0),
@@ -441,11 +464,24 @@ class BlindSpotState:
 
 
 @dataclass(frozen=True)
+class SideArrowState:
+    """Unified CAS-M3 left/right arrow state combining overtakes (flashing) and side-by-side (steady)."""
+
+    left_mode: int = SIDE_ARROW_NONE
+    left_blind_level: int = BLIND_NONE
+    left_class: str = ""
+    right_mode: int = SIDE_ARROW_NONE
+    right_blind_level: int = BLIND_NONE
+    right_class: str = ""
+
+
+@dataclass(frozen=True)
 class RearRadarFrame:
     """Complete frame output consumed by the Qt painter & debug HUD."""
 
     targets: Tuple[TrackedTarget, ...] = ()
     blind_spot: BlindSpotState = BlindSpotState()
+    side_arrows: SideArrowState = SideArrowState()
     primary_overtake_dir: int = OVERTAKE_NONE
     primary_overtake_class: str = ""
     primary_overtake_faster: bool = False
@@ -890,11 +926,27 @@ class RearRadarTracker:
         self.cfg = config or RearRadarConfig()
         self._slots: dict[int, _SlotFilterState] = {}
         self._last_player_time: float = -1.0
+        self._blind_left_level: int = BLIND_NONE
+        self._blind_left_dist: float = 0.0
+        self._blind_left_cls: str = ""
+        self._blind_left_hold_until: float = 0.0
+        self._blind_right_level: int = BLIND_NONE
+        self._blind_right_dist: float = 0.0
+        self._blind_right_cls: str = ""
+        self._blind_right_hold_until: float = 0.0
 
     def reset(self) -> None:
         """Clear all temporal filter states (e.g. session change or vehicle reset)."""
         self._slots.clear()
         self._last_player_time = -1.0
+        self._blind_left_level = BLIND_NONE
+        self._blind_left_dist = 0.0
+        self._blind_left_cls = ""
+        self._blind_left_hold_until = 0.0
+        self._blind_right_level = BLIND_NONE
+        self._blind_right_dist = 0.0
+        self._blind_right_cls = ""
+        self._blind_right_hold_until = 0.0
 
     def set_config(self, config: RearRadarConfig) -> None:
         """Update tunable configuration live."""
@@ -909,13 +961,13 @@ class RearRadarTracker:
         track_length: float = 0.0,
         now_time: float | None = None,
     ) -> RearRadarFrame:
-        """Process one telemetry tick and return ranked targets + blind-spot state."""
+        """Process one telemetry tick and return ranked targets + unified CAS-M3 side arrows."""
         cfg = self.cfg
         now = player.elapsed_time if now_time is None else now_time
 
         # Detect session restart / time rewind
         if self._last_player_time > now + 1.0:
-            self._slots.clear()
+            self.reset()
         self._last_player_time = now
 
         plr_ori = player.ori_matrix if is_valid_orientation_matrix(player.ori_matrix) else IDENTITY_MAT3
@@ -1186,16 +1238,68 @@ class RearRadarTracker:
         # De-conflict overlapping screen-space chevrons (nudge lower-priority chevrons slightly up)
         _deconflict_screen_positions(top_targets)
 
-        # Pick primary horizontal overtake arrow from highest-priority committed target
+        # Apply brief anti-flicker hold to side-by-side blind-spot state
+        if blind_left_level != BLIND_NONE:
+            self._blind_left_level = blind_left_level
+            self._blind_left_dist = blind_left_dist
+            self._blind_left_cls = blind_left_cls
+            self._blind_left_hold_until = now + cfg.blind_spot_hold_time
+        elif self._blind_left_level != BLIND_NONE and now < self._blind_left_hold_until:
+            blind_left_level = self._blind_left_level
+            blind_left_dist = self._blind_left_dist
+            blind_left_cls = self._blind_left_cls
+        else:
+            self._blind_left_level = BLIND_NONE
+            self._blind_left_dist = 0.0
+            self._blind_left_cls = ""
+
+        if blind_right_level != BLIND_NONE:
+            self._blind_right_level = blind_right_level
+            self._blind_right_dist = blind_right_dist
+            self._blind_right_cls = blind_right_cls
+            self._blind_right_hold_until = now + cfg.blind_spot_hold_time
+        elif self._blind_right_level != BLIND_NONE and now < self._blind_right_hold_until:
+            blind_right_level = self._blind_right_level
+            blind_right_dist = self._blind_right_dist
+            blind_right_cls = self._blind_right_cls
+        else:
+            self._blind_right_level = BLIND_NONE
+            self._blind_right_dist = 0.0
+            self._blind_right_cls = ""
+
+        # Pick primary overtake arrow & unified per-side CAS-M3 arrow states (supports 3-wide!)
         primary_overtake_dir = OVERTAKE_NONE
         primary_overtake_cls = ""
         primary_overtake_faster = False
+        left_arrow_mode = SIDE_ARROW_NONE
+        left_arrow_cls = ""
+        right_arrow_mode = SIDE_ARROW_NONE
+        right_arrow_cls = ""
+
         for target in top_targets:
-            if target.overtake_dir != OVERTAKE_NONE:
-                primary_overtake_dir = target.overtake_dir
-                primary_overtake_cls = target.vehicle_class
-                primary_overtake_faster = target.is_faster_class
-                break
+            if target.overtake_dir == OVERTAKE_LEFT:
+                if primary_overtake_dir == OVERTAKE_NONE:
+                    primary_overtake_dir = OVERTAKE_LEFT
+                    primary_overtake_cls = target.vehicle_class
+                    primary_overtake_faster = target.is_faster_class
+                if left_arrow_mode == SIDE_ARROW_NONE:
+                    left_arrow_mode = SIDE_ARROW_OVERTAKE
+                    left_arrow_cls = target.vehicle_class
+            elif target.overtake_dir == OVERTAKE_RIGHT:
+                if primary_overtake_dir == OVERTAKE_NONE:
+                    primary_overtake_dir = OVERTAKE_RIGHT
+                    primary_overtake_cls = target.vehicle_class
+                    primary_overtake_faster = target.is_faster_class
+                if right_arrow_mode == SIDE_ARROW_NONE:
+                    right_arrow_mode = SIDE_ARROW_OVERTAKE
+                    right_arrow_cls = target.vehicle_class
+
+        if blind_left_level != BLIND_NONE and left_arrow_mode == SIDE_ARROW_NONE:
+            left_arrow_mode = SIDE_ARROW_SIDE_BY_SIDE
+            left_arrow_cls = blind_left_cls
+        if blind_right_level != BLIND_NONE and right_arrow_mode == SIDE_ARROW_NONE:
+            right_arrow_mode = SIDE_ARROW_SIDE_BY_SIDE
+            right_arrow_cls = blind_right_cls
 
         # Painter's algorithm order: lowest priority / furthest first, #1 threat last (drawn on top)
         draw_ordered = tuple(reversed(top_targets))
@@ -1209,6 +1313,14 @@ class RearRadarTracker:
                 right_level=blind_right_level,
                 right_distance=blind_right_dist if blind_right_level else 0.0,
                 right_class=blind_right_cls,
+            ),
+            side_arrows=SideArrowState(
+                left_mode=left_arrow_mode,
+                left_blind_level=blind_left_level,
+                left_class=left_arrow_cls,
+                right_mode=right_arrow_mode,
+                right_blind_level=blind_right_level,
+                right_class=right_arrow_cls,
             ),
             primary_overtake_dir=primary_overtake_dir,
             primary_overtake_class=primary_overtake_cls,
@@ -1242,8 +1354,45 @@ class RearRadarTracker:
         is_faster: bool,
         now: float,
     ) -> Tuple[int, str]:
-        """Evaluate CAS-M threat level with instant escalation, closing-speed gates & hysteresis."""
+        """Evaluate CAS-M threat level (Speed Delta km/h or Distance & TTC) with hysteresis."""
         cfg = self.cfg
+
+        if cfg.threat_mode == THREAT_MODE_SPEED_DELTA:
+            v_close_kph = v_close * 3.6
+            caut_kph = cfg.caution_closing_speed_kph
+            crit_kph = max(cfg.critical_closing_speed_kph, caut_kph)
+
+            if v_close_kph >= crit_kph:
+                raw_threat = THREAT_CRITICAL
+                reason = f"dv>={crit_kph:.0f}kph"
+            elif v_close_kph >= caut_kph:
+                raw_threat = THREAT_CAUTION
+                reason = f"dv>={caut_kph:.0f}kph"
+            else:
+                raw_threat = THREAT_SAFE
+                reason = f"dv<{caut_kph:.0f}kph"
+
+            prev = state.threat_level
+            if raw_threat >= prev:
+                state.threat_level = raw_threat
+                if raw_threat > THREAT_SAFE:
+                    state.threat_hold_until = now + cfg.hysteresis_hold_time
+                return raw_threat, reason
+
+            if now < state.threat_hold_until:
+                return prev, f"hold({state.threat_hold_until - now:.2f}s)"
+
+            drop_mult = max(1.0 - cfg.hysteresis_margin, 0.5)
+            if prev == THREAT_CRITICAL and v_close_kph >= crit_kph * drop_mult:
+                return THREAT_CRITICAL, "hyst_crit"
+            if prev == THREAT_CAUTION and v_close_kph >= caut_kph * drop_mult:
+                return THREAT_CAUTION, "hyst_caut"
+
+            state.threat_level = raw_threat
+            if raw_threat > THREAT_SAFE:
+                state.threat_hold_until = now + cfg.hysteresis_hold_time
+            return raw_threat, reason
+
         caution_ttc = cfg.faster_class_caution_ttc if is_faster else cfg.caution_ttc
 
         if dist <= cfg.danger_proximity_distance:
@@ -1315,7 +1464,7 @@ class RearRadarTracker:
         player_yaw_rate: float,
         now: float,
     ) -> Tuple[int, float, str]:
-        """Detect committed left/right overtake requiring closing speed, same-side corridor & debounce."""
+        """Detect committed left/right overtake (including switcheroos) with closing speed & debounce."""
         cfg = self.cfg
         # Damp linear prediction horizon during tight turns so steering yaw doesn't overshoot x_pred
         abs_wy = abs(player_yaw_rate)
@@ -1326,6 +1475,13 @@ class RearRadarTracker:
         raw_dir = OVERTAKE_NONE
         reason = "none"
 
+        # In Speed Delta mode, >= 10 km/h closing (Yellow) with short TTC can legitimately overtake
+        threat_blocked = (
+            cfg.threat_mode != THREAT_MODE_SPEED_DELTA
+            and threat < THREAT_CRITICAL
+            and not is_faster
+        )
+
         if z_dist > cfg.overtake_max_distance:
             reason = f"d>{cfg.overtake_max_distance:.0f}m"
         elif abs(x_screen) > cfg.overtake_max_lateral_offset:
@@ -1334,30 +1490,72 @@ class RearRadarTracker:
             reason = f"vc<{cfg.overtake_min_closing_speed:.1f}"
         elif ttc > cfg.overtake_ttc:
             reason = f"ttc>{cfg.overtake_ttc:.1f}s"
-        elif threat < THREAT_CRITICAL and not is_faster:
+        elif threat_blocked:
             reason = "not_crit"
         else:
-            # Never fire LEFT if car is clearly on the RIGHT (+0.35m) or retreating back toward center (>5.5m behind)
-            retreating_l = z_dist > 5.5 and v_lat > 0.80
-            retreating_r = z_dist > 5.5 and v_lat < -0.80
-            if (
+            # Block retreating cars from triggering on the side they are leaving
+            retreating_l = (z_dist > 5.5 and v_lat > 0.80) or (v_lat > 1.35)
+            retreating_r = (z_dist > 5.5 and v_lat < -0.80) or (v_lat < -1.35)
+
+            # Standard same-side commit OR decisive sweeping switcheroo across centerline
+            std_left = (
                 x_screen <= 0.35
                 and not retreating_l
                 and x_pred <= -cfg.overtake_lateral_threshold
                 and (x_screen <= -cfg.overtake_min_offset or v_lat <= -cfg.overtake_lateral_speed)
-            ):
-                raw_dir = OVERTAKE_LEFT
-                reason = f"commit_L(xp={x_pred:+.2f})"
-            elif (
+            )
+            sweep_left = (
+                abs_wy <= 0.18
+                and x_screen <= 1.35
+                and v_lat <= -cfg.overtake_switcheroo_speed
+                and x_pred <= -cfg.overtake_lateral_threshold
+            )
+            std_right = (
                 x_screen >= -0.35
                 and not retreating_r
                 and x_pred >= cfg.overtake_lateral_threshold
                 and (x_screen >= cfg.overtake_min_offset or v_lat >= cfg.overtake_lateral_speed)
-            ):
+            )
+            sweep_right = (
+                abs_wy <= 0.18
+                and x_screen >= -1.35
+                and v_lat >= cfg.overtake_switcheroo_speed
+                and x_pred >= cfg.overtake_lateral_threshold
+            )
+
+            if std_left or sweep_left:
+                raw_dir = OVERTAKE_LEFT
+                reason = f"{'switch_L' if (sweep_left and not std_left) else 'commit_L'}(xp={x_pred:+.2f})"
+            elif std_right or sweep_right:
                 raw_dir = OVERTAKE_RIGHT
-                reason = f"commit_R(xp={x_pred:+.2f})"
+                reason = f"{'switch_R' if (sweep_right and not std_right) else 'commit_R'}(xp={x_pred:+.2f})"
             else:
                 reason = f"center(x={x_screen:+.2f},xp={x_pred:+.2f})"
+
+        # Immediately cancel stale latched arrow if car abandoned that side (prevents stuck switcheroo!)
+        was_opposite = False
+        if state.overtake_dir == OVERTAKE_RIGHT:
+            abandoned_r = (
+                raw_dir == OVERTAKE_LEFT
+                or x_screen < -0.15
+                or v_lat <= -cfg.overtake_switcheroo_speed
+                or (v_lat <= -0.90 and x_pred < cfg.overtake_lateral_threshold * 0.5)
+            )
+            if abandoned_r:
+                was_opposite = raw_dir == OVERTAKE_LEFT
+                state.overtake_dir = OVERTAKE_NONE
+                state.overtake_hold_until = 0.0
+        elif state.overtake_dir == OVERTAKE_LEFT:
+            abandoned_l = (
+                raw_dir == OVERTAKE_RIGHT
+                or x_screen > 0.15
+                or v_lat >= cfg.overtake_switcheroo_speed
+                or (v_lat >= 0.90 and x_pred > -cfg.overtake_lateral_threshold * 0.5)
+            )
+            if abandoned_l:
+                was_opposite = raw_dir == OVERTAKE_RIGHT
+                state.overtake_dir = OVERTAKE_NONE
+                state.overtake_hold_until = 0.0
 
         # Debounce confirmation before firing a fresh overtake arrow (blocks 1-frame spikes)
         if raw_dir != OVERTAKE_NONE:
@@ -1371,16 +1569,14 @@ class RearRadarTracker:
                 state.overtake_pending_dir = raw_dir
                 state.overtake_pending_since = now
 
+            confirm_req = cfg.overtake_confirm_time * (0.6 if was_opposite else 1.0)
             elapsed_confirm = now - state.overtake_pending_since
-            if elapsed_confirm >= cfg.overtake_confirm_time:
+            if elapsed_confirm >= confirm_req:
                 state.overtake_dir = raw_dir
                 state.overtake_hold_until = now + cfg.overtake_hold_time
                 return raw_dir, x_pred, reason
 
-            # Keep previous latched arrow if still inside hold window, otherwise wait for debounce
-            if state.overtake_dir != OVERTAKE_NONE and now < state.overtake_hold_until:
-                return state.overtake_dir, x_pred, f"hold({state.overtake_hold_until - now:.2f}s)"
-            return OVERTAKE_NONE, x_pred, f"debounce({elapsed_confirm:.2f}/{cfg.overtake_confirm_time:.2f}s)"
+            return OVERTAKE_NONE, x_pred, f"debounce({elapsed_confirm:.2f}/{confirm_req:.2f}s)"
 
         state.overtake_pending_dir = OVERTAKE_NONE
         if state.overtake_dir != OVERTAKE_NONE and now < state.overtake_hold_until:
@@ -1521,12 +1717,32 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
     primary_dir = OVERTAKE_NONE
     primary_cls = ""
     primary_faster = False
+    left_mode = SIDE_ARROW_NONE
+    left_cls = ""
+    right_mode = SIDE_ARROW_NONE
+    right_cls = ""
     for t in targets:
-        if t.overtake_dir != OVERTAKE_NONE:
-            primary_dir = t.overtake_dir
-            primary_cls = t.vehicle_class
-            primary_faster = t.is_faster_class
-            break
+        if t.overtake_dir == OVERTAKE_LEFT:
+            if primary_dir == OVERTAKE_NONE:
+                primary_dir = OVERTAKE_LEFT
+                primary_cls = t.vehicle_class
+                primary_faster = t.is_faster_class
+            left_mode = SIDE_ARROW_OVERTAKE
+            left_cls = t.vehicle_class
+        elif t.overtake_dir == OVERTAKE_RIGHT:
+            if primary_dir == OVERTAKE_NONE:
+                primary_dir = OVERTAKE_RIGHT
+                primary_cls = t.vehicle_class
+                primary_faster = t.is_faster_class
+            right_mode = SIDE_ARROW_OVERTAKE
+            right_cls = t.vehicle_class
+
+    if blind_left != BLIND_NONE and left_mode == SIDE_ARROW_NONE:
+        left_mode = SIDE_ARROW_SIDE_BY_SIDE
+        left_cls = blind_left_cls
+    if blind_right != BLIND_NONE and right_mode == SIDE_ARROW_NONE:
+        right_mode = SIDE_ARROW_SIDE_BY_SIDE
+        right_cls = blind_right_cls
 
     return RearRadarFrame(
         targets=tuple(reversed(targets)),
@@ -1537,6 +1753,14 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
             right_level=blind_right,
             right_distance=3.4 if blind_right else 0.0,
             right_class=blind_right_cls,
+        ),
+        side_arrows=SideArrowState(
+            left_mode=left_mode,
+            left_blind_level=blind_left,
+            left_class=left_cls,
+            right_mode=right_mode,
+            right_blind_level=blind_right,
+            right_class=right_cls,
         ),
         primary_overtake_dir=primary_dir,
         primary_overtake_class=primary_cls,

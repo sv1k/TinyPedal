@@ -137,6 +137,7 @@ def serialize_frame_record(
     ]
 
     bs = frame.blind_spot
+    sa = frame.side_arrows
     return {
         "type": "frame",
         "seq": seq,
@@ -164,6 +165,7 @@ def serialize_frame_record(
         "radar": {
             "targets": target_rows,
             "arrow": frame.primary_overtake_dir,
+            "side_arrows": [sa.left_mode, sa.right_mode],
             "blind": [bs.left_level, _r(bs.left_distance, 2), bs.right_level, _r(bs.right_distance, 2)],
             "wy": _r(frame.player_yaw_rate, 4),
         },
