@@ -294,13 +294,15 @@ def update_priority_low(
             update_time_gap_behind(data, output.dataSet, output.leaderIndex)
 
         # Pit, garage state
-        driver_name = api.read.vehicle.driver_name(index)
         in_pit = api.read.vehicle.in_paddock(index)
-        if data.inPit != in_pit or data.driverName != driver_name:
+        if data.inPit != in_pit:
             data.inPit = in_pit
             _diff_in_pit = True
 
-            # Name (check only if changes)
+        # Name (sync on driver change or stationary)
+        is_stopped = data.speed < 0.3
+        driver_name = api.read.vehicle.driver_name(index)
+        if (is_stopped and in_pit != 2) or data.driverName != driver_name:
             data.driverName = driver_name
             data.vehicleName = api.read.vehicle.vehicle_model(index)
             data.brandName = select_brand_name(data.vehicleName)
@@ -322,15 +324,13 @@ def update_priority_low(
         data.penaltyType = api.read.vehicle.penalty_type(index)
         data.finishState = api.read.vehicle.finish_state(index)
         data.pitRequested = api.read.vehicle.pit_request(index)
-        data.pitTimer.update(in_pit, elapsed_time, laps_completed, data.speed)
+        data.pitTimer.update(in_pit, elapsed_time, laps_completed, is_stopped)
 
         # Lap time, validation
         data.bestLapTime = api.read.timing.best_laptime(index)
-        last_laptime = api.read.timing.last_laptime(index)
-        data.isValidLap = last_laptime > 0
-        data.lastLapTime = abs(last_laptime)
+        data.lastLapTime = api.read.timing.last_laptime(index)
         if 100 > data.distanceIntoLap > 20:  # check only at start of lap
-            data.lapTimeHistory.update(last_laptime, laps_completed, data.bestLapTime)
+            data.lapTimeHistory.update(data.lastLapTime, laps_completed, data.bestLapTime)
 
         # Fuel, energy, stint usage
         fuel_remaining = api.read.engine.fuel_fraction(index)
@@ -352,31 +352,33 @@ def update_priority_low(
         # Update counter
         total_completed_laps += laps_completed
 
-        if in_pit == 0:  # out pit
-            total_out_pits += 1
-            total_pit_requests += data.pitRequested
-            # Nearest traffic time gap (opponents behind local players)
-            opt_time_behind = data.relativeGapBehind
-            if 0 < opt_time_behind < nearest_time_behind:
-                nearest_time_behind = opt_time_behind
-                if under_blue and (not in_race or data.isLapped > 0):
-                    nearest_blue_class = data.vehicleClass
-        elif in_pit == 1:  # in pit (exclude garage)
-            total_in_pits += 1
-            total_stopped_pits += (data.speed < 0.1)
-
-        # Nearest yellow flag distance
-        if data.isYellow:
-            if data.isPlayer:
-                nearest_yellow_ahead = 0.0
-                nearest_yellow_behind = 0.0
+        if in_pit != 2:  # not in garage
+            # Nearest yellow flag distance
+            if data.isYellow:
+                if data.isPlayer:
+                    nearest_yellow_ahead = 0.0
+                    nearest_yellow_behind = 0.0
+                else:
+                    opt_rel_distance = calc.circular_position_relative(
+                        track_length, output.playerData.distanceIntoLap, data.distanceIntoLap)
+                    if nearest_yellow_ahead > opt_rel_distance >= 0:
+                        nearest_yellow_ahead = opt_rel_distance
+                    if nearest_yellow_behind < opt_rel_distance <= 0:
+                        nearest_yellow_behind = opt_rel_distance
+            # In pit lane
+            if in_pit:
+                total_in_pits += 1
+                total_stopped_pits += is_stopped
+            # Out pit (on track)
             else:
-                opt_rel_distance = calc.circular_position_relative(
-                    track_length, output.playerData.distanceIntoLap, data.distanceIntoLap)
-                if nearest_yellow_ahead > opt_rel_distance >= 0:
-                    nearest_yellow_ahead = opt_rel_distance
-                if nearest_yellow_behind < opt_rel_distance <= 0:
-                    nearest_yellow_behind = opt_rel_distance
+                total_out_pits += 1
+                total_pit_requests += data.pitRequested
+                # Nearest traffic time gap (opponents behind local players)
+                opt_time_behind = data.relativeGapBehind
+                if 0 < opt_time_behind < nearest_time_behind:
+                    nearest_time_behind = opt_time_behind
+                    if under_blue and (not in_race or data.isLapped > 0):
+                        nearest_blue_class = data.vehicleClass
 
         # Relative time
         if timeout_1000:
@@ -423,9 +425,8 @@ def update_class_stats(veh_dataset: list[VehicleData]) -> None:
 
         # Check fastest last lap in class
         data.isClassFastestLastLap = False
-        if data.isValidLap:
             laptime_last = data.lastLapTime
-            if laptime_last_fastest > laptime_last:
+        if laptime_last_fastest > laptime_last > 0:
                 laptime_last_fastest = laptime_last
                 data_fastest = data
 
