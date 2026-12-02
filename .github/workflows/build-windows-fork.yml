@@ -75,6 +75,7 @@ jobs:
         run: |
           $ver = (Select-String -Path "./tinypedal/version.py" -Pattern '__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           $label = if ($env:LABEL) { $env:LABEL } else { $env:REF_NAME }
+          $label = $label -replace '^claude/', ''
           $label = $label -replace '[^A-Za-z0-9._-]', '-'
           $sha = $env:SHA.Substring(0, 7)
           $zipName = "TinyPedal-$ver-$label-$sha-windows.zip"
