@@ -1937,6 +1937,8 @@ WIDGET_DEFAULT = {
         "blind_spot_side_range": 4.5,
         "blind_spot_critical_side_range": 2.8,
         "blind_spot_minimum_side_range": 1.1,
+        "enable_same_class_touch_zone_flash": True,
+        "touch_zone_minimum_behind_distance": 1.0,
         "show_distance_scale": True,
         "distance_scale_maximum": 100.0,
         "distance_scale_step": 20.0,

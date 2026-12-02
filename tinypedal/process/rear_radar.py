@@ -277,6 +277,10 @@ class RearRadarConfig:
     blind_spot_critical_side: float = 2.8
     blind_spot_min_side: float = 1.1
     blind_spot_hold_time: float = 0.20
+    # Same/slower class cars: flashing arrow only in the touch zone (their nose by my rear wheel),
+    # no predictive overtake arrow. Faster classes keep the predictive arrow.
+    same_class_touch_zone_flash: bool = True
+    touch_zone_min_behind: float = 1.0       # CG-to-CG meters behind; closer = fully alongside (steady)
 
     # Filtering, smoothing, hysteresis, multi-car caps
     max_tracked_vehicles: int = 3
@@ -333,6 +337,8 @@ class RearRadarConfig:
             blind_spot_side_range=max(float(wcfg.get("blind_spot_side_range", 4.5)), 1.0),
             blind_spot_critical_side=max(float(wcfg.get("blind_spot_critical_side_range", 2.8)), 0.5),
             blind_spot_min_side=max(float(wcfg.get("blind_spot_minimum_side_range", 1.1)), 0.2),
+            same_class_touch_zone_flash=bool(wcfg.get("enable_same_class_touch_zone_flash", True)),
+            touch_zone_min_behind=max(float(wcfg.get("touch_zone_minimum_behind_distance", 1.0)), 0.0),
             max_tracked_vehicles=max(int(wcfg.get("maximum_tracked_vehicles", 3)), 1),
             ignore_pit_lane_vehicles=bool(wcfg.get("enable_ignore_pit_lane_vehicles", True)),
             hairpin_track_distance_multiplier=max(float(wcfg.get("hairpin_filter_distance_multiplier", 1.8)), 1.0),
@@ -934,6 +940,10 @@ class RearRadarTracker:
         self._blind_right_dist: float = 0.0
         self._blind_right_cls: str = ""
         self._blind_right_hold_until: float = 0.0
+        self._touch_left_until: float = 0.0
+        self._touch_left_cls: str = ""
+        self._touch_right_until: float = 0.0
+        self._touch_right_cls: str = ""
 
     def reset(self) -> None:
         """Clear all temporal filter states (e.g. session change or vehicle reset)."""
@@ -947,6 +957,10 @@ class RearRadarTracker:
         self._blind_right_dist = 0.0
         self._blind_right_cls = ""
         self._blind_right_hold_until = 0.0
+        self._touch_left_until = 0.0
+        self._touch_left_cls = ""
+        self._touch_right_until = 0.0
+        self._touch_right_cls = ""
 
     def set_config(self, config: RearRadarConfig) -> None:
         """Update tunable configuration live."""
@@ -1071,6 +1085,20 @@ class RearRadarTracker:
                             blind_right_level = level
                             blind_right_dist = abs_lat
                             blind_right_cls = opp.vehicle_class
+
+                    # Touch zone: same/slower class car close alongside with its nose by my rear wheel
+                    if (
+                        cfg.same_class_touch_zone_flash
+                        and not is_faster
+                        and level == BLIND_CRITICAL
+                        and cg_rear >= cfg.touch_zone_min_behind
+                    ):
+                        if cg_screen_x < 0.0:
+                            self._touch_left_until = now + cfg.blind_spot_hold_time
+                            self._touch_left_cls = opp.vehicle_class
+                        else:
+                            self._touch_right_until = now + cfg.blind_spot_hold_time
+                            self._touch_right_cls = opp.vehicle_class
 
             # Physical bumper-to-bumper longitudinal distance (decoupled from optical camera depth!)
             bumper_dist = cg_rear - camera.bumper_distance_offset
@@ -1294,6 +1322,14 @@ class RearRadarTracker:
                     right_arrow_mode = SIDE_ARROW_OVERTAKE
                     right_arrow_cls = target.vehicle_class
 
+        # Touch zone flash (same/slower class nose by my rear wheel) outranks a steady side arrow
+        if left_arrow_mode == SIDE_ARROW_NONE and now < self._touch_left_until:
+            left_arrow_mode = SIDE_ARROW_OVERTAKE
+            left_arrow_cls = self._touch_left_cls
+        if right_arrow_mode == SIDE_ARROW_NONE and now < self._touch_right_until:
+            right_arrow_mode = SIDE_ARROW_OVERTAKE
+            right_arrow_cls = self._touch_right_cls
+
         if blind_left_level != BLIND_NONE and left_arrow_mode == SIDE_ARROW_NONE:
             left_arrow_mode = SIDE_ARROW_SIDE_BY_SIDE
             left_arrow_cls = blind_left_cls
@@ -1474,6 +1510,13 @@ class RearRadarTracker:
 
         raw_dir = OVERTAKE_NONE
         reason = "none"
+
+        # Same/slower class: no predictive arrow, only the touch-zone flash (blind-spot monitor style)
+        if cfg.same_class_touch_zone_flash and not is_faster:
+            state.overtake_dir = OVERTAKE_NONE
+            state.overtake_pending_dir = OVERTAKE_NONE
+            state.overtake_hold_until = 0.0
+            return OVERTAKE_NONE, x_pred, "class:touch_zone_only"
 
         # In Speed Delta mode, >= 10 km/h closing (Yellow) with short TTC can legitimately overtake
         threat_blocked = (

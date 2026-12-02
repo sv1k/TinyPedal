@@ -355,7 +355,8 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
 
     def test_matched_speed_straight_staggered_never_triggers_false_overtake(self):
         """Regression: car 8m behind at same speed staggered 1.2m left must NOT trigger dive arrow."""
-        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0)
+        # Predictive arrow for same-class cars (touch-zone-only mode off) to exercise the predictor
+        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0, same_class_touch_zone_flash=False)
         tracker = RearRadarTracker(cfg)
         plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -70.0), t=10.0)
         opp = _make_vehicle(
@@ -415,6 +416,7 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
             velocity_smoothing_tau=0.0,
             overtake_confirm_time=0.0,
             lateral_velocity_source="Coriolis Corrected",
+            same_class_touch_zone_flash=False,
         )
         plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
 
@@ -451,7 +453,7 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
 
     def test_three_wide_simultaneous_overtake_and_side_by_side_arrows(self):
         """3-wide: car overtaking on LEFT (flashing) + car side-by-side on RIGHT (steady) show both arrows."""
-        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0)
+        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0, same_class_touch_zone_flash=False)
         tracker = RearRadarTracker(cfg)
         plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
         opp_diver_left = _make_vehicle(
@@ -471,6 +473,48 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         self.assertEqual(f_draft.side_arrows.left_mode, SIDE_ARROW_NONE)
         self.assertEqual(f_draft.side_arrows.right_mode, SIDE_ARROW_NONE)
 
+    def test_same_class_flashes_only_in_touch_zone_faster_class_keeps_prediction(self):
+        """Blind-spot monitor style: same class flashes when its nose is by my rear wheel, not before."""
+        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
+
+        # Same-class GT3 diving left 12m back: no predictive flash
+        gt3_dive = _make_vehicle(slot_id=1, driver="GT3", pos=(1.3, 0.0, 16.0), local_vel=(1.2, 0.0, -64.0), t=10.0)
+        f = RearRadarTracker(cfg).update(plr, [gt3_dive], self.cam, now_time=10.0)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_NONE)
+        self.assertEqual(f.targets[0].overtake_reason, "class:touch_zone_only")
+
+        # Same-class GT3 close on the left, its CG 2.7m behind mine (front wheel by my rear wheel): flash
+        gt3_touch = _make_vehicle(slot_id=1, driver="GT3", pos=(2.0, 0.0, 2.7), local_vel=(0.0, 0.0, -51.0), t=10.0)
+        f = RearRadarTracker(cfg).update(plr, [gt3_touch], self.cam, now_time=10.0)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_OVERTAKE)
+        self.assertEqual(f.side_arrows.left_class, "GT3")
+
+        # Fully alongside (CG level) or laterally further out: steady side-by-side arrow, no flash
+        gt3_level = _make_vehicle(slot_id=1, driver="GT3", pos=(2.0, 0.0, 0.3), local_vel=(0.0, 0.0, -50.0), t=10.0)
+        f = RearRadarTracker(cfg).update(plr, [gt3_level], self.cam, now_time=10.0)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_SIDE_BY_SIDE)
+        gt3_wide = _make_vehicle(slot_id=1, driver="GT3", pos=(3.6, 0.0, 2.7), local_vel=(0.0, 0.0, -51.0), t=10.0)
+        f = RearRadarTracker(cfg).update(plr, [gt3_wide], self.cam, now_time=10.0)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_SIDE_BY_SIDE)
+
+        # Touch flash holds briefly (anti-flicker) after the car leaves the zone
+        tracker = RearRadarTracker(cfg)
+        tracker.update(plr, [gt3_touch], self.cam, now_time=10.0)
+        f = tracker.update(plr, [], self.cam, now_time=10.1)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_OVERTAKE)
+        f = tracker.update(plr, [], self.cam, now_time=10.5)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_NONE)
+
+        # Faster-class Hypercar on the same dive keeps the predictive flashing arrow
+        hyper_dive = _make_vehicle(
+            slot_id=2, driver="Hyper", veh_class="Hypercar", pos=(1.3, 0.0, 16.0),
+            local_vel=(1.2, 0.0, -64.0), est_laptime=100.0, t=10.0,
+        )
+        f = RearRadarTracker(cfg).update(plr, [hyper_dive], self.cam, now_time=10.0)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_OVERTAKE)
+        self.assertEqual(f.primary_overtake_dir, OVERTAKE_LEFT)
+
     def test_switcheroo_immediately_cancels_old_side_and_flips_to_new_side(self):
         """Opponent sets up RIGHT then sweeps hard LEFT: RIGHT arrow clears immediately and flips to LEFT."""
         cfg = RearRadarConfig(
@@ -478,6 +522,7 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
             overtake_confirm_time=0.12,
             overtake_hold_time=0.45,
             lateral_velocity_source="Coriolis Corrected",
+            same_class_touch_zone_flash=False,
         )
         tracker = RearRadarTracker(cfg)
         plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
