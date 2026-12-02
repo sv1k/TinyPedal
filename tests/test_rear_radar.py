@@ -50,6 +50,7 @@ from tinypedal.process.rear_radar import (
     is_faster_vehicle_class,
     local_to_camera_frame,
     make_orientation_matrix_ypr,
+    overtake_distance_limit,
     mat3_mul_vec,
     mat3_t_mul_vec,
     project_to_monitor,
@@ -352,6 +353,33 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         frame_c = tracker_c.update(plr, [opp_center], self.cam, now_time=5.0)
         self.assertEqual(frame_c.targets[0].threat_level, THREAT_CRITICAL)
         self.assertEqual(frame_c.primary_overtake_dir, OVERTAKE_NONE)
+
+    def test_slow_corner_entry_needs_nose_at_bumper_for_overtake_arrow(self):
+        """Regression: slow corner entry (~55 km/h) must not flash for a car 8m back drifting wide."""
+        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0)
+        # Player braked to 55 km/h for a hairpin; car behind 8m back, 1.2m left, moving left, closing fast
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -15.3), t=5.0)
+        opp = _make_vehicle(slot_id=1, driver="Late", pos=(1.2, 0.0, 12.0), local_vel=(1.5, 0.0, -21.0), t=5.0)
+        frame = RearRadarTracker(cfg).update(plr, [opp], self.cam, now_time=5.0)
+        self.assertEqual(frame.primary_overtake_dir, OVERTAKE_NONE)
+        self.assertIn("d>3.5m", frame.targets[0].overtake_reason)
+
+        # Same move with its nose at the rear bumper (2.5m) still flashes
+        opp_close = _make_vehicle(slot_id=1, driver="Late", pos=(1.2, 0.0, 6.5), local_vel=(1.5, 0.0, -21.0), t=5.0)
+        frame_close = RearRadarTracker(cfg).update(plr, [opp_close], self.cam, now_time=5.0)
+        self.assertEqual(frame_close.primary_overtake_dir, OVERTAKE_LEFT)
+
+        # At speed (180 km/h) the same 8m move keeps flashing as before
+        plr_fast = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=5.0)
+        opp_fast = _make_vehicle(slot_id=1, driver="Late", pos=(1.2, 0.0, 12.0), local_vel=(1.5, 0.0, -55.7), t=5.0)
+        frame_fast = RearRadarTracker(cfg).update(plr_fast, [opp_fast], self.cam, now_time=5.0)
+        self.assertEqual(frame_fast.primary_overtake_dir, OVERTAKE_LEFT)
+
+        # Limit ramps 3.5m -> 32m between 70 and 90 km/h; 0 disables the slow gate
+        self.assertAlmostEqual(overtake_distance_limit(cfg, 70.0 / 3.6), 3.5)
+        self.assertAlmostEqual(overtake_distance_limit(cfg, 80.0 / 3.6), 17.75)
+        self.assertAlmostEqual(overtake_distance_limit(cfg, 90.0 / 3.6), 32.0)
+        self.assertAlmostEqual(overtake_distance_limit(RearRadarConfig(overtake_slow_speed_kph=0.0), 5.0), 32.0)
 
     def test_matched_speed_straight_staggered_never_triggers_false_overtake(self):
         """Regression: car 8m behind at same speed staggered 1.2m left must NOT trigger dive arrow."""

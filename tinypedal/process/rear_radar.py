@@ -258,6 +258,7 @@ class RearRadarConfig:
 
     # Overtake / dive-bomb prediction
     overtake_max_distance: float = 32.0
+    overtake_slow_speed_kph: float = 70.0     # at/below player speed: arrow only within danger_proximity_distance (0 = off)
     overtake_ttc: float = 1.65
     overtake_min_closing_speed: float = 2.8   # m/s (~10 km/h) minimum closing speed for dive arrow
     overtake_confirm_time: float = 0.18       # seconds sustained lateral commit before firing arrow
@@ -317,6 +318,7 @@ class RearRadarConfig:
             critical_ttc=max(float(wcfg.get("critical_ttc_threshold", 1.5)), 0.1),
             min_closing_speed=max(float(wcfg.get("minimum_closing_speed", 0.5)), 0.05),
             overtake_max_distance=max(float(wcfg.get("overtake_maximum_distance", 32.0)), 5.0),
+            overtake_slow_speed_kph=max(float(wcfg.get("overtake_slow_speed_kph", 70.0)), 0.0),
             overtake_ttc=max(float(wcfg.get("overtake_ttc_threshold", 1.65)), 0.2),
             overtake_min_closing_speed=max(float(wcfg.get("overtake_minimum_closing_speed", 2.8)), 0.0),
             overtake_confirm_time=max(float(wcfg.get("overtake_confirm_time", 0.18)), 0.0),
@@ -1180,7 +1182,8 @@ class RearRadarTracker:
             # Evaluate Bosch CAS-M threat state + hysteresis + diagnostic reasons
             threat, threat_reason = self._evaluate_threat(state, bumper_dist, v_close, ttc, is_faster, now)
             overtake_dir, x_pred, overtake_reason = self._evaluate_overtake(
-                state, threat, cg_screen_x, bumper_dist, v_close, v_lat, ttc, is_faster, wy, now
+                state, threat, cg_screen_x, bumper_dist, v_close, v_lat, ttc, is_faster, wy, now,
+                player.speed,
             )
 
             # Composite urgency score (higher = more urgent)
@@ -1463,6 +1466,7 @@ class RearRadarTracker:
         is_faster: bool,
         player_yaw_rate: float,
         now: float,
+        player_speed: float = 0.0,
     ) -> Tuple[int, float, str]:
         """Detect committed left/right overtake (including switcheroos) with closing speed & debounce."""
         cfg = self.cfg
@@ -1482,8 +1486,9 @@ class RearRadarTracker:
             and not is_faster
         )
 
-        if z_dist > cfg.overtake_max_distance:
-            reason = f"d>{cfg.overtake_max_distance:.0f}m"
+        max_dist = overtake_distance_limit(cfg, player_speed)
+        if z_dist > max_dist:
+            reason = f"d>{max_dist:.1f}m"
         elif abs(x_screen) > cfg.overtake_max_lateral_offset:
             reason = f"|x|>{cfg.overtake_max_lateral_offset:.1f}m"
         elif v_close < cfg.overtake_min_closing_speed:
@@ -1584,6 +1589,31 @@ class RearRadarTracker:
 
         state.overtake_dir = OVERTAKE_NONE
         return OVERTAKE_NONE, x_pred, reason
+
+
+# Speed band above overtake_slow_speed_kph over which the overtake distance ramps back to full
+OVERTAKE_SLOW_BLEND_KPH = 20.0
+
+
+def overtake_distance_limit(cfg: RearRadarConfig, player_speed: float) -> float:
+    """Max bumper distance (m) at which a car behind may trigger the overtake arrow.
+
+    Slow corner entries (heavy braking, turn-in) make cars behind look like they
+    commit to a pass. At or below overtake_slow_speed_kph the arrow needs the car's
+    nose near the rear bumper (danger_proximity_distance). The limit ramps back to
+    overtake_max_distance over the next 20 km/h; faster speeds are unchanged.
+    """
+    full = cfg.overtake_max_distance
+    slow = cfg.overtake_slow_speed_kph / 3.6
+    if slow <= 0.0:
+        return full
+    near = min(cfg.danger_proximity_distance, full)
+    if player_speed <= slow:
+        return near
+    blend_end = slow + OVERTAKE_SLOW_BLEND_KPH / 3.6
+    if player_speed >= blend_end:
+        return full
+    return near + (full - near) * (player_speed - slow) / (blend_end - slow)
 
 
 def _deconflict_screen_positions(targets_by_priority: list[TrackedTarget]) -> None:

@@ -1921,6 +1921,7 @@ WIDGET_DEFAULT = {
         "minimum_closing_speed": 0.5,
         "show_overtake_arrow": True,
         "overtake_maximum_distance": 32.0,
+        "overtake_slow_speed_kph": 70.0,
         "overtake_ttc_threshold": 1.65,
         "overtake_minimum_closing_speed": 2.8,
         "overtake_confirm_time": 0.18,
