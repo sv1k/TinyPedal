@@ -1895,6 +1895,7 @@ WIDGET_DEFAULT = {
         "lmu_mirror_height": 0.0,
         "enable_mirror_horizontal": True,
         "enable_ignore_pit_lane_vehicles": True,
+        "enable_auto_hide_in_qualifying": True,
         "enable_demo_preview": False,
         "show_debug_window": False,
         "show_record_indicator": True,
