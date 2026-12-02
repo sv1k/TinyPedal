@@ -212,6 +212,7 @@ ABBR_PATTERN = "|".join(
         "lmu",
         "rpm",
         "rf2",
+        "rtg",
         "ttc",
         "udp",
         "url",

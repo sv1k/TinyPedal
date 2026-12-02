@@ -240,7 +240,7 @@ class RearRadarConfig:
     max_detection_distance_faster_class: float = 100.0
     min_detection_distance: float = 0.25
     distance_scale_max: float = 80.0
-    ttc_scale_max: float = 3.0
+    rtg_scale_max: float = 3.0
 
     # Threat thresholds
     threat_mode: str = THREAT_MODE_SPEED_DELTA
@@ -303,7 +303,7 @@ class RearRadarConfig:
             ),
             min_detection_distance=max(float(wcfg.get("minimum_detection_distance", 0.25)), 0.05),
             distance_scale_max=max(float(wcfg.get("distance_scale_maximum", 80.0)), 10.0),
-            ttc_scale_max=max(float(wcfg.get("ttc_scale_maximum", 3.0)), 0.5),
+            rtg_scale_max=max(float(wcfg.get("rtg_scale_maximum", 3.0)), 0.5),
             threat_mode=str(wcfg.get("rear_radar_threat_mode", THREAT_MODE_SPEED_DELTA)),
             caution_closing_speed_kph=max(float(wcfg.get("caution_closing_speed_kph", 10.0)), 0.5),
             critical_closing_speed_kph=max(float(wcfg.get("critical_closing_speed_kph", 20.0)), 1.0),
@@ -418,6 +418,17 @@ class VehicleSample:
     has_local_vel: bool = True
     local_rot: Vec3 = (0.0, 0.0, 0.0)     # (pitch_x, yaw_y, roll_z) rad/s
     local_accel: Vec3 = (0.0, 0.0, 0.0)   # (lat_x, vert_y, lgt_z) m/s^2
+    time_gap_behind: float = float("inf")  # Real time gap behind player (s), from LMU time into lap
+
+
+def real_time_gap_behind(plr_time_into: float, opp_time_into: float, plr_laptime: float) -> float:
+    """Real time gap (s) of a car behind the player, same as Vehicles module relativeGapBehind.
+
+    Wraps across the start/finish line using the player's estimated lap time.
+    """
+    if plr_laptime <= 0.0 or not isfinite(plr_time_into) or not isfinite(opp_time_into):
+        return float("inf")
+    return (plr_time_into - opp_time_into) % plr_laptime
 
 
 @dataclass
@@ -442,6 +453,7 @@ class TrackedTarget:
     rank: int = 0            # 0 = highest-priority threat
     proximity_scale: float = 1.0  # Smooth icon scale factor [0.65 .. 1.35]
     is_yellow: bool = False
+    time_gap: float = float("inf")  # Real time gap behind player (s) for the RTG scale
     # Diagnostic breakdown (displayed in real-time Debug Window)
     raw_lateral_speed: float = 0.0
     corr_lateral_speed: float = 0.0
@@ -1213,6 +1225,7 @@ class RearRadarTracker:
                     urgency=urgency,
                     proximity_scale=prox_scale,
                     is_yellow=opp.is_yellow,
+                    time_gap=opp.time_gap_behind,
                     raw_lateral_speed=state.ema_v_lat_raw,
                     corr_lateral_speed=state.ema_v_lat_corr,
                     fd_lateral_speed=state.ema_v_lat_fd,
@@ -1646,6 +1659,7 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
                 urgency=80.0,
                 rank=0,
                 proximity_scale=0.72 + 0.58 * p,
+                time_gap=dist1 / 62.0,
             )
         )
     elif phase < 11.0:
@@ -1676,6 +1690,7 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
             urgency=40.0,
             rank=1,
             proximity_scale=0.92,
+            time_gap=dist2 / 58.0,
         )
     )
 
@@ -1700,6 +1715,7 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
             urgency=12.0,
             rank=2,
             proximity_scale=0.72,
+            time_gap=dist3 / 55.0,
         )
     )
 

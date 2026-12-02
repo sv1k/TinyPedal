@@ -54,6 +54,7 @@ from tinypedal.process.rear_radar import (
     mat3_t_mul_vec,
     project_to_monitor,
     read_lmu_mirror_settings,
+    real_time_gap_behind,
 )
 from tinypedal.setting.default_rear_radar import (
     DEFAULT_QUAD,
@@ -352,6 +353,18 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         frame_c = tracker_c.update(plr, [opp_center], self.cam, now_time=5.0)
         self.assertEqual(frame_c.targets[0].threat_level, THREAT_CRITICAL)
         self.assertEqual(frame_c.primary_overtake_dir, OVERTAKE_NONE)
+
+    def test_real_time_gap_behind_wraps_lap_and_reaches_target(self):
+        self.assertAlmostEqual(real_time_gap_behind(50.0, 48.8, 120.0), 1.2, places=6)
+        # Car behind still on previous lap side of start/finish line
+        self.assertAlmostEqual(real_time_gap_behind(0.5, 119.0, 120.0), 1.5, places=6)
+        self.assertEqual(real_time_gap_behind(10.0, 9.0, 0.0), float("inf"))
+
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=10.0)
+        opp = _make_vehicle(slot_id=1, driver="Gap", pos=(0.0, 0.0, 30.0), t=10.0)
+        opp = VehicleSample(**{**opp.__dict__, "time_gap_behind": 0.62})
+        frame = RearRadarTracker(self.cfg).update(plr, [opp], self.cam, now_time=10.0)
+        self.assertAlmostEqual(frame.targets[0].time_gap, 0.62, places=6)
 
     def test_matched_speed_straight_staggered_never_triggers_false_overtake(self):
         """Regression: car 8m behind at same speed staggered 1.2m left must NOT trigger dive arrow."""
