@@ -15,6 +15,10 @@ on:
         options:
           - "2"
           - "6"
+      label:
+        description: "Artifact label, e.g. feature name (default: branch name)"
+        required: false
+        default: ""
 
 jobs:
   build-windows:
@@ -63,15 +67,24 @@ jobs:
 
       - name: Package TinyPedal Windows ZIP
         shell: pwsh
+        env:
+          # passed via env, not inlined, so a label can't inject script code
+          LABEL: ${{ inputs.label }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
         run: |
           $ver = (Select-String -Path "./tinypedal/version.py" -Pattern '__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          $zipName = "TinyPedal-$ver-rear-radar-windows.zip"
+          $label = if ($env:LABEL) { $env:LABEL } else { $env:REF_NAME }
+          $label = $label -replace '[^A-Za-z0-9._-]', '-'
+          $sha = $env:SHA.Substring(0, 7)
+          $zipName = "TinyPedal-$ver-$label-$sha-windows.zip"
           Compress-Archive -Path ./dist/TinyPedal -DestinationPath "./$zipName" -Force
           echo "ZIP_NAME=$zipName" >> $env:GITHUB_ENV
+          echo "ARTIFACT_NAME=TinyPedal-$label-$sha" >> $env:GITHUB_ENV
 
       - name: Upload Windows build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TinyPedal-rear-radar-windows
+          name: ${{ env.ARTIFACT_NAME }}
           path: ${{ env.ZIP_NAME }}
           retention-days: 30
