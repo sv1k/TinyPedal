@@ -1244,6 +1244,7 @@ class Realtime(Overlay):
             monitor_aspect=self._monitor_aspect,
             track_length=track_length,
             now_time=now,
+            marker_overhang_v=self._marker_overhang_v(),
         )
 
         if self._recorder.is_recording:
@@ -1282,6 +1283,20 @@ class Realtime(Overlay):
     # ------------------------------------------------------------------
     # Per-car profile & geometry management
     # ------------------------------------------------------------------
+
+    def _marker_overhang_v(self) -> float:
+        """Max normalized height a marker + class tag reaches above its roof pin.
+
+        Mirrors the geometry in _draw_target_marker at the largest proximity scale (1.35),
+        so cars whose roof dropped below the monitor keep their visible marker part.
+        """
+        s = self._marker_scale * 1.35
+        aspect = max(self._monitor_aspect, 0.5)
+        if self._marker_style == MARKER_STYLE_TRIANGLE:
+            body = 0.104 * s * aspect
+        else:
+            body = (0.0075 * 3.8 + 0.064 + 0.044) * s * aspect
+        return body + 0.06  # class tag above the body
 
     def _detect_vehicle_model(self) -> str:
         """Read current vehicle model name cleanly (empty if not in session)."""
@@ -2301,7 +2316,7 @@ class Realtime(Overlay):
         """Draw compact multiclass badge (e.g. HY, LMP2) scaled to LCD or screen resolution."""
         if not alias:
             return
-        pt = map_pt(u, max(v, 0.08))
+        pt = map_pt(u, v)  # no clamp: the tag moves with its marker and is clipped by the bezel
         painter.save()
         if lcd_buf_h > 0:
             font = QFont(self._font_badge)

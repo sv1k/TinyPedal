@@ -353,6 +353,24 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         self.assertEqual(frame_c.targets[0].threat_level, THREAT_CRITICAL)
         self.assertEqual(frame_c.primary_overtake_dir, OVERTAKE_NONE)
 
+    def test_roof_below_monitor_kept_while_marker_overhang_visible(self):
+        """Regression: cresting a hill drops the car behind below the monitor bottom; keep its chevron."""
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=10.0)
+        # 10m behind and 5m lower (dip behind the crest): roof pin lands just below the monitor (v ~ 1.12)
+        opp = _make_vehicle(slot_id=1, driver="Low", pos=(0.0, -5.0, 10.0), t=10.0)
+
+        culled = RearRadarTracker(self.cfg).update(plr, [opp], self.cam, now_time=10.0)
+        self.assertEqual(len(culled.targets), 0)
+
+        kept = RearRadarTracker(self.cfg).update(plr, [opp], self.cam, now_time=10.0, marker_overhang_v=0.3)
+        self.assertEqual(len(kept.targets), 1)
+        self.assertGreater(kept.targets[0].v, 1.08)
+
+        # Far below (marker fully off screen) is still culled
+        opp_deep = _make_vehicle(slot_id=1, driver="Low", pos=(0.0, -12.0, 10.0), t=10.0)
+        deep = RearRadarTracker(self.cfg).update(plr, [opp_deep], self.cam, now_time=10.0, marker_overhang_v=0.3)
+        self.assertEqual(len(deep.targets), 0)
+
     def test_matched_speed_straight_staggered_never_triggers_false_overtake(self):
         """Regression: car 8m behind at same speed staggered 1.2m left must NOT trigger dive arrow."""
         cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0)
