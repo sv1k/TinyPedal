@@ -85,6 +85,7 @@ from ..process.rear_radar import (
     SIDE_ARROW_NONE,
     SIDE_ARROW_OVERTAKE,
     SIDE_ARROW_SIDE_BY_SIDE,
+    SIDE_ARROW_SIDE_FLASH,
     THREAT_CAUTION,
     THREAT_CRITICAL,
     THREAT_SAFE,
@@ -368,7 +369,12 @@ class RearRadarDebugWindow(QWidget):
     _THREAT_NAME = {THREAT_SAFE: "SAFE", THREAT_CAUTION: "CAUT", THREAT_CRITICAL: "CRIT"}
     _ARROW_NAME = {OVERTAKE_NONE: "NONE", OVERTAKE_LEFT: "LEFT", OVERTAKE_RIGHT: "RGHT"}
     _BLIND_NAME = {BLIND_NONE: "-", BLIND_NEARBY: "NEAR", BLIND_CRITICAL: "CRIT"}
-    _SIDE_ARROW_NAME = {SIDE_ARROW_NONE: "-", SIDE_ARROW_SIDE_BY_SIDE: "SIDE", SIDE_ARROW_OVERTAKE: "OVRT"}
+    _SIDE_ARROW_NAME = {
+        SIDE_ARROW_NONE: "-",
+        SIDE_ARROW_SIDE_BY_SIDE: "SIDE",
+        SIDE_ARROW_OVERTAKE: "OVRT",
+        SIDE_ARROW_SIDE_FLASH: "FLSH",
+    }
 
     def __init__(
         self,
@@ -2344,7 +2350,11 @@ class Realtime(Overlay):
         flash_on: bool,
         stroke_scale: float,
     ) -> None:
-        """Draw unified Bosch CAS-M3 left/right arrows (flashing = overtake, steady = side-by-side, supports 3-wide)."""
+        """Draw unified left/right arrows (supports 3-wide).
+
+        Flashing overtake color = faster car committing to a pass. Flashing side color = car
+        just joined my side. Steady = car still at my side (red very close, orange further out).
+        """
         sa = frame.side_arrows
         if sa.left_mode == SIDE_ARROW_NONE and sa.right_mode == SIDE_ARROW_NONE:
             return
@@ -2378,8 +2388,8 @@ class Realtime(Overlay):
             elif not show_blind:
                 continue
 
-            # Flashing for active overtake, solid/steady for side-by-side
-            if mode == SIDE_ARROW_OVERTAKE and self._flash_enabled and not flash_on:
+            # Flashing for active overtake and for a car that just joined my side, steady after
+            if mode in (SIDE_ARROW_OVERTAKE, SIDE_ARROW_SIDE_FLASH) and self._flash_enabled and not flash_on:
                 continue
 
             if direction == OVERTAKE_LEFT:
