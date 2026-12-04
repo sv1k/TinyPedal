@@ -246,6 +246,11 @@ class RearRadarConfig:
     threat_mode: str = THREAT_MODE_SPEED_DELTA
     caution_closing_speed_kph: float = 10.0    # Yellow at >= 10 km/h delta (Green < 10 km/h)
     critical_closing_speed_kph: float = 20.0   # Red at >= 20 km/h delta (Yellow 10..19.9 km/h)
+    # Speed Delta range caps: closing speed alone flags far cars that are only catching up
+    # through a braking zone (they brake later, then slow down too) and never arrive.
+    critical_max_distance: float = 25.0        # Red only within this bumper distance (m)
+    caution_max_distance: float = 40.0         # Yellow only within this bumper distance (m)
+    faster_class_threat_distance_multiplier: float = 2.0  # Faster classes close quicker: wider caps
     caution_distance: float = 22.0
     caution_proximity_distance: float = 12.0   # yellow even at matched speed when very close
     critical_distance: float = 10.0
@@ -307,6 +312,11 @@ class RearRadarConfig:
             threat_mode=str(wcfg.get("rear_radar_threat_mode", THREAT_MODE_SPEED_DELTA)),
             caution_closing_speed_kph=max(float(wcfg.get("caution_closing_speed_kph", 10.0)), 0.5),
             critical_closing_speed_kph=max(float(wcfg.get("critical_closing_speed_kph", 20.0)), 1.0),
+            critical_max_distance=max(float(wcfg.get("critical_maximum_distance", 25.0)), 1.0),
+            caution_max_distance=max(float(wcfg.get("caution_maximum_distance", 40.0)), 1.0),
+            faster_class_threat_distance_multiplier=max(
+                float(wcfg.get("faster_class_threat_distance_multiplier", 2.0)), 1.0
+            ),
             caution_distance=max(float(wcfg.get("caution_distance_threshold", 22.0)), 1.0),
             caution_proximity_distance=max(float(wcfg.get("caution_proximity_distance", 12.0)), 0.5),
             critical_distance=max(float(wcfg.get("critical_distance_threshold", 10.0)), 0.5),
@@ -1361,13 +1371,19 @@ class RearRadarTracker:
             v_close_kph = v_close * 3.6
             caut_kph = cfg.caution_closing_speed_kph
             crit_kph = max(cfg.critical_closing_speed_kph, caut_kph)
+            range_mult = cfg.faster_class_threat_distance_multiplier if is_faster else 1.0
+            caut_max = cfg.caution_max_distance * range_mult
+            crit_max = min(cfg.critical_max_distance * range_mult, caut_max)
 
-            if v_close_kph >= crit_kph:
+            if v_close_kph >= crit_kph and dist <= crit_max:
                 raw_threat = THREAT_CRITICAL
                 reason = f"dv>={crit_kph:.0f}kph"
-            elif v_close_kph >= caut_kph:
+            elif v_close_kph >= caut_kph and dist <= caut_max:
                 raw_threat = THREAT_CAUTION
-                reason = f"dv>={caut_kph:.0f}kph"
+                reason = f"dv>={caut_kph:.0f}kph" if v_close_kph < crit_kph else f"d>{crit_max:.0f}m"
+            elif v_close_kph >= caut_kph:
+                raw_threat = THREAT_SAFE
+                reason = f"d>{caut_max:.0f}m"
             else:
                 raw_threat = THREAT_SAFE
                 reason = f"dv<{caut_kph:.0f}kph"
@@ -1383,9 +1399,10 @@ class RearRadarTracker:
                 return prev, f"hold({state.threat_hold_until - now:.2f}s)"
 
             drop_mult = max(1.0 - cfg.hysteresis_margin, 0.5)
-            if prev == THREAT_CRITICAL and v_close_kph >= crit_kph * drop_mult:
+            range_hyst = 1.0 + cfg.hysteresis_margin
+            if prev == THREAT_CRITICAL and v_close_kph >= crit_kph * drop_mult and dist <= crit_max * range_hyst:
                 return THREAT_CRITICAL, "hyst_crit"
-            if prev == THREAT_CAUTION and v_close_kph >= caut_kph * drop_mult:
+            if prev == THREAT_CAUTION and v_close_kph >= caut_kph * drop_mult and dist <= caut_max * range_hyst:
                 return THREAT_CAUTION, "hyst_caut"
 
             state.threat_level = raw_threat

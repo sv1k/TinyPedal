@@ -269,8 +269,8 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         frame = tracker.update(plr, [opp_caut_hi], self.cam, now_time=11.0)
         self.assertEqual(frame.targets[0].threat_level, THREAT_CAUTION)
 
-        # +21.6 km/h (+6.0 m/s) >= 20 km/h -> THREAT_CRITICAL (Red)
-        opp_crit = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 32.0), local_vel=(0.0, 0.0, -56.0), t=11.5)
+        # +21.6 km/h (+6.0 m/s) >= 20 km/h within 25m red range -> THREAT_CRITICAL (Red)
+        opp_crit = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 26.0), local_vel=(0.0, 0.0, -56.0), t=11.5)
         frame = tracker.update(plr, [opp_crit], self.cam, now_time=11.5)
         self.assertEqual(frame.targets[0].threat_level, THREAT_CRITICAL)
 
@@ -279,6 +279,37 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         opp_ttc_caut = _make_vehicle(slot_id=2, driver="Opp2", pos=(0.0, 0.0, 44.0), local_vel=(0.0, 0.0, -65.0), t=10.0)
         f_ttc = tracker_ttc.update(plr, [opp_ttc_caut], self.cam, now_time=10.0)
         self.assertEqual(f_ttc.targets[0].threat_level, THREAT_CAUTION)
+
+    def test_speed_delta_threat_is_capped_by_distance(self):
+        """Regression: same-class car far behind closing fast under my braking is not a red/yellow threat."""
+        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, hysteresis_hold_time=0.0, hysteresis_margin=0.0)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
+
+        def threat(dist: float, veh_class: str = "GT3", est: float = 120.0) -> int:
+            # +40 km/h closing (11.1 m/s), well above the 20 km/h red threshold
+            opp = _make_vehicle(
+                slot_id=1, driver="Far", veh_class=veh_class, est_laptime=est,
+                pos=(0.0, 0.0, dist + 4.0), local_vel=(0.0, 0.0, -61.1), t=10.0,
+            )
+            return RearRadarTracker(cfg).update(plr, [opp], self.cam, now_time=10.0).targets[0].threat_level
+
+        # Same class: red within 25m, yellow within 40m, green beyond (50m and 80m were red before)
+        self.assertEqual(threat(20.0), THREAT_CRITICAL)
+        self.assertEqual(threat(35.0), THREAT_CAUTION)
+        self.assertEqual(threat(50.0), THREAT_SAFE)
+        self.assertEqual(threat(78.0), THREAT_SAFE)
+
+        # Faster class closes quicker: double range (red within 50m, yellow within 80m)
+        self.assertEqual(threat(45.0, "Hypercar", 100.0), THREAT_CRITICAL)
+        self.assertEqual(threat(70.0, "Hypercar", 100.0), THREAT_CAUTION)
+        self.assertEqual(threat(90.0, "Hypercar", 100.0), THREAT_SAFE)
+
+        # Red latched up close drops once the car is out of red range (no stuck red at distance)
+        tracker = RearRadarTracker(cfg)
+        near = _make_vehicle(slot_id=1, driver="Far", pos=(0.0, 0.0, 24.0), local_vel=(0.0, 0.0, -61.1), t=10.0)
+        self.assertEqual(tracker.update(plr, [near], self.cam, now_time=10.0).targets[0].threat_level, THREAT_CRITICAL)
+        away = _make_vehicle(slot_id=1, driver="Far", pos=(0.0, 0.0, 36.0), local_vel=(0.0, 0.0, -61.1), t=10.5)
+        self.assertEqual(tracker.update(plr, [away], self.cam, now_time=10.5).targets[0].threat_level, THREAT_CAUTION)
 
     def test_hysteresis_prevents_flicker_on_deescalation(self):
         cfg = RearRadarConfig(hysteresis_hold_time=0.40, velocity_smoothing_tau=0.0)
