@@ -118,6 +118,10 @@ CORNER_LABELS = ("TL", "TR", "BR", "BL")
 QUAD_PADDING_PX = 18
 HANDLE_RADIUS_PX = 10
 HANDLE_HIT_RADIUS_PX = 18
+# While recording: auto screenshot at strong dash motion (for offline fitting of the motion model)
+AUTO_MARK_SHIFT_PX = 12.0
+AUTO_MARK_ROLL_DEG = 1.5
+AUTO_MARK_INTERVAL = 2.0
 
 
 def _event_pos(event) -> QPointF:
@@ -726,6 +730,8 @@ class Realtime(Overlay):
         self._rec_burst_interval: float = max(float(self.wcfg["record_mark_burst_interval"]), 0.05)
         self._rec_max_opp_dist: float = max(float(self.wcfg["record_maximum_opponent_distance"]), 30.0)
         self._show_rec_indicator: bool = bool(self.wcfg["show_record_indicator"])
+        self._rec_auto_motion: bool = bool(self.wcfg["record_auto_mark_on_motion"])
+        self._rec_last_auto_mark: float = 0.0
 
         # Calibration mode state
         self._calibrating: bool = False
@@ -1043,7 +1049,26 @@ class Realtime(Overlay):
         self._apply_live_motion_transform()
         self._push_debug_frame(sim_time)
         self.update()
+        self._auto_mark_on_motion(now)
         self._process_pending_bursts(now)
+
+    def _auto_mark_on_motion(self, now: float) -> None:
+        """While recording, grab a monitor screenshot when the dash moves strongly.
+
+        Elevation changes, kerbs and camber transitions are where the compensation model is
+        tested hardest; these frames let tools/fit_dash_motion.py measure the real dash
+        position against the overlay without pressing MARK by hand.
+        """
+        if not self._rec_auto_motion or not self._recorder.is_recording:
+            return
+        motion = self._motion_state
+        if abs(motion.dy_px) < AUTO_MARK_SHIFT_PX and abs(motion.droll_deg) < AUTO_MARK_ROLL_DEG:
+            return
+        if now - self._rec_last_auto_mark < AUTO_MARK_INTERVAL:
+            return
+        self._rec_last_auto_mark = now
+        self._rec_mark_id += 1
+        self._capture_mark_snapshot(self._rec_mark_id, burst_idx=0, now=now, note="auto_motion")
 
     def _refresh_lmu_mirror_settings(self, now: float, force: bool = False) -> None:
         """Read LMU Rearview Width/Height from Settings.JSON every ~2s (or use manual overrides)."""

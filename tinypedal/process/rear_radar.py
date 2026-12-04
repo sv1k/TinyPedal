@@ -76,6 +76,9 @@ LAT_VEL_RAW = "Raw 3D Velocity"
 
 GRAVITY = 9.80665
 
+# Slow baseline (s) removed from vertical G before the optional heave shift
+HEAVE_BASELINE_TIME = 0.45
+
 # Fallback WEC/endurance class speed tier (lower = faster class) used only when
 # estimated lap times have not yet differentiated classes (e.g. practice out-lap).
 CLASS_SPEED_TIER: Mapping[str, int] = {
@@ -348,20 +351,25 @@ class RearRadarConfig:
 
 @dataclass(frozen=True)
 class MotionCompensationConfig:
-    """Cockpit camera motion compensation (LMU Stabilise Horizon + optional G-force head physics)."""
+    """Cockpit camera motion compensation (LMU Stabilise Horizon + optional G-force head physics).
+
+    Defaults are fitted to 154 in-game screenshots (Daytona + Monza, McLaren 720S GT3): the dash
+    follows a short pitch lag and does not roll. The old values (gain 0.25, 0.45 s, roll 0.25)
+    applied about a third of the real pitch shift and added a false roll shift.
+    """
 
     enabled: bool = True
     cockpit_vfov: float = 50.0          # Player cockpit vertical FOV in degrees
-    horizon_pitch_gain: float = 0.25    # Stabilise Horizon pitch gain (0=Off, ~0.25=Low, ~0.55=Med, ~0.85=High)
-    horizon_roll_gain: float = 0.25     # Stabilise Horizon roll gain (0=Off, ~0.25=Low, ~0.55=Med, ~0.85=High)
-    horizon_filter_time: float = 0.45   # Low-pass slope tracker time constant (seconds)
+    horizon_pitch_gain: float = 1.6     # Dash shift per pitch lag (1.6 at 50 deg FOV = 1.0 at ~32 deg FOV)
+    horizon_roll_gain: float = 0.0      # Dash roll per roll lag (0 = dash does not roll, as measured)
+    horizon_filter_time: float = 0.15   # Camera lag time constant behind the chassis (seconds)
     gforce_sway_x: float = 0.0          # Lateral G horizontal shift (px per G; 0 for Head Physics 0%)
     gforce_pitch_y: float = 0.0         # Longitudinal G vertical shift (px per G; +braking)
     gforce_heave_y: float = 0.0         # High-pass vertical bump shift (px per G)
     gforce_roll_deg: float = 0.0        # Lateral G head roll (deg per G)
     gforce_zoom: float = 0.0            # Longitudinal G lean-in scale (fraction per G)
     gforce_filter_time: float = 0.10    # G-force spring smoothing time constant (seconds)
-    max_shift_px: float = 35.0          # Hard translation clamp (px)
+    max_shift_px: float = 90.0          # Hard translation clamp (px)
     max_roll_deg: float = 6.0           # Hard roll clamp (degrees)
 
     @classmethod
@@ -369,16 +377,16 @@ class MotionCompensationConfig:
         return cls(
             enabled=bool(wcfg.get("enable_motion_compensation", True)),
             cockpit_vfov=max(min(float(wcfg.get("cockpit_vertical_fov", 50.0)), 140.0), 15.0),
-            horizon_pitch_gain=float(wcfg.get("motion_horizon_pitch_gain", 0.25)),
-            horizon_roll_gain=float(wcfg.get("motion_horizon_roll_gain", 0.25)),
-            horizon_filter_time=max(float(wcfg.get("motion_horizon_filter_time", 0.45)), 0.05),
+            horizon_pitch_gain=float(wcfg.get("motion_pitch_gain", 1.6)),
+            horizon_roll_gain=float(wcfg.get("motion_roll_gain", 0.0)),
+            horizon_filter_time=max(float(wcfg.get("motion_filter_time", 0.15)), 0.02),
             gforce_sway_x=float(wcfg.get("motion_gforce_sway_x", 0.0)),
             gforce_pitch_y=float(wcfg.get("motion_gforce_pitch_y", 0.0)),
             gforce_heave_y=float(wcfg.get("motion_gforce_heave_y", 0.0)),
             gforce_roll_deg=float(wcfg.get("motion_gforce_roll_deg", 0.0)),
             gforce_zoom=float(wcfg.get("motion_gforce_zoom", 0.0)),
             gforce_filter_time=max(float(wcfg.get("motion_gforce_filter_time", 0.10)), 0.01),
-            max_shift_px=max(float(wcfg.get("motion_maximum_shift_px", 35.0)), 0.0),
+            max_shift_px=max(float(wcfg.get("motion_shift_limit_px", 90.0)), 0.0),
             max_roll_deg=max(float(wcfg.get("motion_maximum_roll_deg", 6.0)), 0.0),
         )
 
@@ -702,7 +710,7 @@ class CockpitMotionCompensator:
         self._last_time = now_time
 
         # 1. Stabilise Horizon: track smoothed road slope, measure high-pass chassis pitch/roll delta
-        alpha_h = 1.0 - exp(-dt / max(cfg.horizon_filter_time, 0.05))
+        alpha_h = 1.0 - exp(-dt / max(cfg.horizon_filter_time, 0.02))
         self._ema_pitch += alpha_h * (pitch - self._ema_pitch)
         self._ema_roll += alpha_h * (roll - self._ema_roll)
         dpitch = pitch - self._ema_pitch
@@ -720,7 +728,8 @@ class CockpitMotionCompensator:
         self._ema_lat_g += alpha_g * (lat_g - self._ema_lat_g)
         self._ema_lgt_g += alpha_g * (lgt_g - self._ema_lgt_g)
         # High-pass vertical G so sustained hills/gravity don't bias vertical heave
-        self._ema_vert_baseline += alpha_h * (vert_g - self._ema_vert_baseline)
+        alpha_base = 1.0 - exp(-dt / HEAVE_BASELINE_TIME)
+        self._ema_vert_baseline += alpha_base * (vert_g - self._ema_vert_baseline)
         vert_bump_g = vert_g - self._ema_vert_baseline
         self._ema_vert_g += alpha_g * (vert_bump_g - self._ema_vert_g)
 

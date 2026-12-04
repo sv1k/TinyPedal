@@ -639,6 +639,32 @@ class TestCockpitMotionCompensator(unittest.TestCase):
             st_hill = comp.update(m_hill, (0.0, 0.0, 0.0), 1080.0, now_time=t)
         self.assertLess(abs(st_hill.dy_px), 0.5)
 
+    def test_default_motion_model_matches_screenshot_fit(self):
+        """Defaults fitted to in-game screenshots: strong fast pitch lag, no dash roll, wide clamp."""
+        cfg = MotionCompensationConfig.from_wcfg(WIDGET_DEFAULT["rear_radar"])
+        self.assertAlmostEqual(cfg.horizon_pitch_gain, 1.6)
+        self.assertAlmostEqual(cfg.horizon_roll_gain, 0.0)
+        self.assertAlmostEqual(cfg.horizon_filter_time, 0.15)
+        self.assertAlmostEqual(cfg.max_shift_px, 90.0)
+
+        # Crest: nose pitches down at 6 deg/s for 1s on a 1440p screen (elevation change + camber roll)
+        comp = CockpitMotionCompensator(cfg)
+        comp.update(IDENTITY_MAT3, (0.0, 0.0, 0.0), 1440.0, now_time=0.0)
+        st = None
+        for i in range(1, 61):
+            t = i / 60.0
+            ori = make_orientation_matrix_ypr(0.0, math.radians(-6.0 * t), math.radians(4.0 * t))
+            st = comp.update(ori, (0.0, 0.0, 0.0), 1440.0, now_time=t)
+        # Steady lag = rate * time constant = 0.9 deg -> ~39 px down at 2470 px/rad (old model gave ~18 px)
+        self.assertTrue(34.0 < st.dy_px < 42.0, st.dy_px)
+        # Camber change no longer rotates the monitor (old roll gain moved it ~16 px per degree)
+        self.assertEqual(st.roll_deg, 0.0)
+
+        # Old clamp of 35 px would have cut this shift; a spin/crash is still bounded
+        m_crash = make_orientation_matrix_ypr(0.0, math.radians(-30.0), 0.0)
+        st_crash = comp.update(m_crash, (0.0, 0.0, 0.0), 1440.0, now_time=1.02)
+        self.assertAlmostEqual(st_crash.dy_px, 90.0)
+
     def test_apply_motion_rotates_off_center_monitor_around_screen_center(self):
         # Right-side cockpit monitor offset to the right of screen center (960, 540)
         quad = [(1200.0, 680.0), (1560.0, 680.0), (1560.0, 880.0), (1200.0, 880.0)]
