@@ -543,13 +543,33 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         ]
         frame = tracker.update(plr, opps, self.cam, now_time=10.0)
         self.assertEqual(len(frame.targets), 3)
-        # Painter's order: highest urgency (#0) MUST be LAST so it renders on top
+        # Painter's order: nearest car (#0) MUST be LAST so it renders on top
         self.assertEqual(frame.targets[-1].slot_id, 13)
         self.assertEqual(frame.targets[-1].rank, 0)
         # Mid2 is nearly aligned behind Urgent (u ~ 0.5) -> de-conflicted display_v nudged up
         mid = next(t for t in frame.targets if t.slot_id == 12)
         urgent = frame.targets[-1]
         self.assertLess(mid.display_v, urgent.display_v)
+
+    def test_tracking_follows_order_behind_not_threat_urgency(self):
+        """Regression: the car right behind must be marked even when cars further back close faster."""
+        cfg = RearRadarConfig(max_tracked_vehicles=3, velocity_smoothing_tau=0.0)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
+        opps = [
+            # Two cars right behind at matched speed (green)
+            _make_vehicle(slot_id=21, driver="Next", pos=(0.5, 0.0, 14.5), local_vel=(0.0, 0.0, -50.0), t=10.0),
+            _make_vehicle(slot_id=22, driver="Second", pos=(-1.0, 0.0, 16.0), local_vel=(0.0, 0.0, -50.0), t=10.0),
+            # Three cars further back, all closing fast (they brake later than me)
+            _make_vehicle(slot_id=23, driver="Third", pos=(1.5, 0.0, 28.0), local_vel=(0.0, 0.0, -58.0), t=10.0),
+            _make_vehicle(slot_id=24, driver="Fourth", pos=(-2.0, 0.0, 42.0), local_vel=(0.0, 0.0, -60.0), t=10.0),
+            _make_vehicle(slot_id=25, driver="Fifth", pos=(2.5, 0.0, 57.0), local_vel=(0.0, 0.0, -62.0), t=10.0),
+        ]
+        frame = RearRadarTracker(cfg).update(plr, opps, self.cam, now_time=10.0)
+        # Painter's order is furthest first: third, second, next
+        self.assertEqual([t.slot_id for t in frame.targets], [23, 22, 21])
+        self.assertEqual([t.rank for t in frame.targets], [2, 1, 0])
+        # Diagnostics list keeps the same nearest-first order
+        self.assertEqual([t.slot_id for t in frame.debug_targets], [21, 22, 23, 24, 25])
 
     def test_faster_class_detection_laptime_and_fallback(self):
         self.assertTrue(is_faster_vehicle_class("Hypercar", 102.0, "GT3", 120.0))

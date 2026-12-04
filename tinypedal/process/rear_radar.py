@@ -438,8 +438,8 @@ class TrackedTarget:
     display_v: float         # De-conflicted vertical pos for chevron body
     threat_level: int        # THREAT_SAFE / THREAT_CAUTION / THREAT_CRITICAL
     overtake_dir: int        # OVERTAKE_NONE / OVERTAKE_LEFT / OVERTAKE_RIGHT
-    urgency: float           # Composite score for ranking & z-order
-    rank: int = 0            # 0 = highest-priority threat
+    urgency: float           # Composite threat score (diagnostics; not used for ranking)
+    rank: int = 0            # 0 = nearest car behind
     proximity_scale: float = 1.0  # Smooth icon scale factor [0.65 .. 1.35]
     is_yellow: bool = False
     # Diagnostic breakdown (displayed in real-time Debug Window)
@@ -1228,8 +1228,9 @@ class RearRadarTracker:
                 if stale_id not in seen_slots:
                     del self._slots[stale_id]
 
-        # Sort highest urgency first, cap to max_tracked_vehicles
-        candidates.sort(key=lambda t: t.urgency, reverse=True)
+        # Track cars in their order behind the player: nearest first, cap to max_tracked_vehicles.
+        # (Ranking by urgency let far fast-closing cars push the car right behind off the monitor.)
+        candidates.sort(key=lambda t: t.distance)
         debug_targets = tuple(candidates[:5])
         top_targets = candidates[: cfg.max_tracked_vehicles]
         for rank, target in enumerate(candidates[:5]):
@@ -1301,7 +1302,7 @@ class RearRadarTracker:
             right_arrow_mode = SIDE_ARROW_SIDE_BY_SIDE
             right_arrow_cls = blind_right_cls
 
-        # Painter's algorithm order: lowest priority / furthest first, #1 threat last (drawn on top)
+        # Painter's algorithm order: furthest first, nearest car last (drawn on top)
         draw_ordered = tuple(reversed(top_targets))
 
         return RearRadarFrame(
@@ -1708,7 +1709,7 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
         blind_right_cls = "GT3"
 
     max_cap = config.max_tracked_vehicles if config else 3
-    targets.sort(key=lambda t: t.urgency, reverse=True)
+    targets.sort(key=lambda t: t.distance)
     targets = targets[:max_cap]
     for rank, t in enumerate(targets):
         t.rank = rank
