@@ -705,6 +705,8 @@ class Realtime(Overlay):
         # Runtime frame & timing state
         self._frame: RearRadarFrame = RearRadarFrame()
         self._visible_for_car: bool = False
+        self._hide_in_qualifying: bool = bool(self.wcfg["enable_auto_hide_in_qualifying"])
+        self._session_hidden: bool = False
         self._demo_start_time: float = monotonic()
         self._last_tick_time: float = monotonic()
         self._ema_fps: float = 60.0
@@ -969,7 +971,7 @@ class Realtime(Overlay):
             super().setVisible(False)
             return
         # Only show in normal driving mode if current car has an enabled profile
-        super().setVisible(self._visible_for_car)
+        super().setVisible(self._visible_for_car and not self._session_hidden)
 
     def post_update(self):
         """Clear targets and reset motion filter when leaving track."""
@@ -1012,6 +1014,8 @@ class Realtime(Overlay):
         self._refresh_car_profile(force=False)
         if not self._visible_for_car or self._homography is None:
             return
+        if self._update_session_hidden():
+            return
 
         # Reset temporal filters if player reset vehicle or switched sessions
         resets = realtime_state.resets
@@ -1044,6 +1048,20 @@ class Realtime(Overlay):
         self._push_debug_frame(sim_time)
         self.update()
         self._process_pending_bursts(now)
+
+    def _update_session_hidden(self) -> bool:
+        """Hide whole widget in qualifying; return True while hidden.
+
+        LMU qualifying makes other cars invisible while they stay on track in
+        telemetry, so markers and warnings would track ghost cars.
+        """
+        hidden = self._hide_in_qualifying and api.read.session.session_type() == 2
+        if hidden != self._session_hidden:
+            self._session_hidden = hidden
+            self._tracker.reset()
+            self._frame = RearRadarFrame()
+            self.setVisible(not hidden)
+        return hidden
 
     def _refresh_lmu_mirror_settings(self, now: float, force: bool = False) -> None:
         """Read LMU Rearview Width/Height from Settings.JSON every ~2s (or use manual overrides)."""
