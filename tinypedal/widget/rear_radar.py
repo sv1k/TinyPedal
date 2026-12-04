@@ -2089,8 +2089,8 @@ class Realtime(Overlay):
         """Draw scale pips, tracked target markers, and unified CAS-M3 left/right side arrows."""
         frame = self._frame
 
-        if self.wcfg["show_scale_pips"] and frame.targets:
-            self._draw_scale_pips(painter, map_pt, frame.targets, stroke_scale)
+        if self.wcfg["show_scale_pips"] and (frame.targets or frame.rtg_markers):
+            self._draw_scale_pips(painter, map_pt, frame, stroke_scale)
 
         for target in frame.targets:
             self._draw_target_marker(painter, map_pt, target, stroke_scale, lcd_buf_h)
@@ -2140,13 +2140,15 @@ class Realtime(Overlay):
         self,
         painter: QPainter,
         map_pt: Callable[[float, float], QPointF],
-        targets: Sequence[TrackedTarget],
+        frame: RearRadarFrame,
         stroke_scale: float,
     ) -> None:
         """Draw live distance & RTG (real time gap) diamonds along left and right scales.
 
         Diamonds always use the car's class color (never threat color), so classes
-        stay distinguishable on both scales.
+        stay distinguishable on both scales. Distance diamonds follow the tracked
+        chevron targets; RTG diamonds follow frame.rtg_markers, which reach past the
+        chevron detection range.
         """
         max_d = max(float(self.wcfg["distance_scale_maximum"]), 10.0)
         max_t = max(float(self.wcfg["rtg_scale_maximum"]), 0.5)
@@ -2165,30 +2167,29 @@ class Realtime(Overlay):
                 (center_u - half_u, v_pos),
             ))
 
-        for target in targets:
-            is_primary = target.rank == 0
-            alpha = 1.0 if is_primary else self._secondary_opacity
-            fill, _ = self._class_style(target.vehicle_class)
+        def draw(class_name: str, is_primary: bool, frac: float, on_left: bool) -> None:
+            fill, _ = self._class_style(class_name)
             size_u = 0.017 if is_primary else 0.012
             half_u = size_u * 0.8
             half_v = size_u * self._monitor_aspect * 0.8
-
+            v_pos = bot_v - min(max(frac, 0.0), 1.0) * span_v
+            center_u = (0.008 + half_u) if on_left else (0.992 - half_u)
             painter.save()
-            painter.setOpacity(alpha)
+            painter.setOpacity(1.0 if is_primary else self._secondary_opacity)
             painter.setPen(outline_pen)
             painter.setBrush(QBrush(fill))
-
-            if 0.0 <= target.distance <= max_d:
-                frac = min(max(target.distance / max_d, 0.0), 1.0)
-                v_pos = bot_v - frac * span_v
-                painter.drawPolygon(diamond(0.008 + half_u, v_pos, half_u, half_v))
-
-            if isfinite(target.time_gap) and 0.0 <= target.time_gap <= max_t:
-                frac = min(max(target.time_gap / max_t, 0.0), 1.0)
-                v_pos = bot_v - frac * span_v
-                painter.drawPolygon(diamond(0.992 - half_u, v_pos, half_u, half_v))
-
+            painter.drawPolygon(diamond(center_u, v_pos, half_u, half_v))
             painter.restore()
+
+        for target in frame.targets:
+            if 0.0 <= target.distance <= max_d:
+                draw(target.vehicle_class, target.rank == 0, target.distance / max_d, on_left=True)
+
+        # Nearest gap is drawn last (on top) and at full size
+        for idx in range(len(frame.rtg_markers) - 1, -1, -1):
+            marker = frame.rtg_markers[idx]
+            if 0.0 <= marker.time_gap <= max_t:
+                draw(marker.vehicle_class, idx == 0, marker.time_gap / max_t, on_left=False)
 
     def _draw_target_marker(
         self,

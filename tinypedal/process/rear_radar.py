@@ -488,10 +488,20 @@ class SideArrowState:
 
 
 @dataclass(frozen=True)
+class RtgMarker:
+    """One car on the RTG (real time gap) scale. Independent of chevron detection range & camera FOV."""
+
+    slot_id: int
+    vehicle_class: str
+    time_gap: float  # seconds behind the player
+
+
+@dataclass(frozen=True)
 class RearRadarFrame:
     """Complete frame output consumed by the Qt painter & debug HUD."""
 
     targets: Tuple[TrackedTarget, ...] = ()
+    rtg_markers: Tuple[RtgMarker, ...] = ()  # nearest gap first, capped to max_tracked_vehicles
     blind_spot: BlindSpotState = BlindSpotState()
     side_arrows: SideArrowState = SideArrowState()
     primary_overtake_dir: int = OVERTAKE_NONE
@@ -996,6 +1006,7 @@ class RearRadarTracker:
 
         seen_slots: set[int] = set()
         candidates: list[TrackedTarget] = []
+        rtg_candidates: list[RtgMarker] = []
 
         blind_left_level = BLIND_NONE
         blind_left_dist = 999.0
@@ -1009,6 +1020,11 @@ class RearRadarTracker:
                 continue
             if cfg.ignore_pit_lane_vehicles and player.in_pit == 0 and opp.in_pit == 1:
                 continue
+
+            # RTG scale covers every car within the scale's time span, however far back it is
+            # (3 s is 150-250 m at speed, well past the chevron detection range)
+            if 0.0 <= opp.time_gap_behind <= cfg.rtg_scale_max:
+                rtg_candidates.append(RtgMarker(opp.slot_id, opp.vehicle_class, opp.time_gap_behind))
 
             slot_id = opp.slot_id
             seen_slots.add(slot_id)
@@ -1317,8 +1333,11 @@ class RearRadarTracker:
         # Painter's algorithm order: lowest priority / furthest first, #1 threat last (drawn on top)
         draw_ordered = tuple(reversed(top_targets))
 
+        rtg_candidates.sort(key=lambda m: m.time_gap)
+
         return RearRadarFrame(
             targets=draw_ordered,
+            rtg_markers=tuple(rtg_candidates[: cfg.max_tracked_vehicles]),
             blind_spot=BlindSpotState(
                 left_level=blind_left_level,
                 left_distance=blind_left_dist if blind_left_level else 0.0,
@@ -1760,8 +1779,15 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
         right_mode = SIDE_ARROW_SIDE_BY_SIDE
         right_cls = blind_right_cls
 
+    rtg_max = config.rtg_scale_max if config else 3.0
+    rtg_markers = sorted(
+        (RtgMarker(t.slot_id, t.vehicle_class, t.time_gap) for t in targets if t.time_gap <= rtg_max),
+        key=lambda m: m.time_gap,
+    )
+
     return RearRadarFrame(
         targets=tuple(reversed(targets)),
+        rtg_markers=tuple(rtg_markers),
         blind_spot=BlindSpotState(
             left_level=blind_left,
             left_distance=2.1 if blind_left else 0.0,

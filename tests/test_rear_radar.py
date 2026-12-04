@@ -366,6 +366,32 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         frame = RearRadarTracker(self.cfg).update(plr, [opp], self.cam, now_time=10.0)
         self.assertAlmostEqual(frame.targets[0].time_gap, 0.62, places=6)
 
+    def test_rtg_markers_reach_past_chevron_detection_range(self):
+        """RTG diamonds show every car within the scale's time span, even 150-200m back with no chevron."""
+        cfg = RearRadarConfig(max_tracked_vehicles=3, rtg_scale_max=3.0)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=10.0)
+
+        def car(slot: int, z: float, gap: float, in_pit: int = 0) -> VehicleSample:
+            base = _make_vehicle(slot_id=slot, driver=f"D{slot}", pos=(0.0, 0.0, z), in_pit=in_pit, t=10.0)
+            return VehicleSample(**{**base.__dict__, "time_gap_behind": gap})
+
+        opps = [
+            car(1, 30.0, 0.55),            # in chevron range
+            car(2, 150.0, 2.4),            # beyond the 80m chevron range, inside the 3s scale
+            car(3, 195.0, 2.95),           # ~200m back, still on the scale
+            car(4, 240.0, 3.6),            # past the scale
+            car(5, 60.0, 1.1, in_pit=1),   # pit lane traffic is ignored
+            car(6, 110.0, 1.8),
+        ]
+        frame = RearRadarTracker(cfg).update(plr, opps, self.cam, now_time=10.0)
+        self.assertEqual([t.slot_id for t in frame.targets], [1])
+        # Nearest gap first, capped to max_tracked_vehicles
+        self.assertEqual([m.slot_id for m in frame.rtg_markers], [1, 6, 2])
+        self.assertAlmostEqual(frame.rtg_markers[2].time_gap, 2.4)
+
+        frame5 = RearRadarTracker(RearRadarConfig(max_tracked_vehicles=5)).update(plr, opps, self.cam, now_time=10.0)
+        self.assertEqual([m.slot_id for m in frame5.rtg_markers], [1, 6, 2, 3])
+
     def test_matched_speed_straight_staggered_never_triggers_false_overtake(self):
         """Regression: car 8m behind at same speed staggered 1.2m left must NOT trigger dive arrow."""
         cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0)
