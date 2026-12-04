@@ -1353,6 +1353,15 @@ class Realtime(Overlay):
         screen_quad = _normalized_to_screen_quad(profile.get("quad", DEFAULT_QUAD), self._screen_geom)
         self._apply_screen_quad(profile, screen_quad, full_screen)
 
+    def _calibration_window_geometry(self) -> QRect:
+        """Calibration window area: all monitors of the virtual desktop (fallback: profile screen)."""
+        screen = _find_screen(self._cal_profile.get("screen_name", "") if self._cal_profile else "")
+        if screen is not None:
+            virtual = screen.virtualGeometry()
+            if virtual.isValid() and virtual.contains(self._screen_geom):
+                return virtual
+        return QRect(self._screen_geom)
+
     def _window_margin_px(self) -> int:
         """Margin around quad bounding box so motion-compensated shifts/rolls never clip."""
         motion_pad = int(ceil(self._motion_cfg.max_shift_px)) + 16 if self._motion_cfg.enabled else 0
@@ -1379,10 +1388,13 @@ class Realtime(Overlay):
                 self.move(0, 0)
                 self.resize(win_w, win_h)
             else:
-                win_x = self._screen_geom.x()
-                win_y = self._screen_geom.y()
-                win_w = self._screen_geom.width()
-                win_h = self._screen_geom.height()
+                # Span the whole virtual desktop so corners can be dragged onto a
+                # neighbouring monitor (e.g. rear screen continuing on a side monitor)
+                cal_geom = self._calibration_window_geometry()
+                win_x = cal_geom.x()
+                win_y = cal_geom.y()
+                win_w = cal_geom.width()
+                win_h = cal_geom.height()
                 self.move(win_x, win_y)
                 self.resize(win_w, win_h)
         else:
@@ -1840,8 +1852,8 @@ class Realtime(Overlay):
     def mouseMoveEvent(self, event):
         if self._calibrating and self._cal_profile is not None:
             pos = _event_pos(event)
-            origin_x = float(self._screen_geom.x())
-            origin_y = float(self._screen_geom.y())
+            # Local widget pos -> global desktop pos (window may span several monitors)
+            origin_x, origin_y = self._win_origin
 
             if self._cal_drag_corner >= 0:
                 candidate = list(self._cal_quad_screen)
