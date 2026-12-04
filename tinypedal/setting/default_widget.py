@@ -1897,6 +1897,7 @@ WIDGET_DEFAULT = {
         "enable_ignore_pit_lane_vehicles": True,
         "enable_demo_preview": False,
         "show_debug_window": False,
+        "show_debug_border": True,
         "show_record_indicator": True,
         "record_screenshot_margin_px": 40,
         "record_mark_burst_count": 3,
@@ -1986,6 +1987,7 @@ WIDGET_DEFAULT = {
         "blind_spot_critical_color": "#C8342C",
         "calibration_grid_color": "#AA00E5FF",
         "calibration_background_color": "#44000000",
+        "debug_border_color": "#FF00FF",
     },
     "relative": {
         "enable": False,

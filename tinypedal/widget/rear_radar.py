@@ -645,6 +645,8 @@ class Realtime(Overlay):
         self._color_blind_critical = QColor(self.wcfg["blind_spot_critical_color"])
         self._color_cal_grid = QColor(self.wcfg["calibration_grid_color"])
         self._color_cal_bg = QColor(self.wcfg["calibration_background_color"])
+        self._show_debug_border: bool = bool(self.wcfg["show_debug_border"])
+        self._color_debug_border = QColor(self.wcfg["debug_border_color"])
 
         self._lcd_enabled = bool(self.wcfg["enable_lcd_effect"])
         self._lcd_width = max(int(self.wcfg["lcd_resolution_width"]), 120)
@@ -2019,6 +2021,9 @@ class Realtime(Overlay):
 
         painter.restore()
 
+        if not self._calibrating and self._show_debug_border and len(self._local_quad) == 4:
+            self._draw_debug_border(painter)
+
         # 2. Unclipped calibration handles & quad border
         if self._calibrating:
             self._draw_calibration_handles(painter)
@@ -2483,6 +2488,19 @@ class Realtime(Overlay):
             if in_l or in_r:
                 painter.drawLine(self._map_pt(ul, vl), self._map_pt(ur, vr))
 
+        painter.restore()
+
+    def _draw_debug_border(self, painter: QPainter) -> None:
+        """Draw temporary debug border on left, bottom and right quad edges (unclipped)."""
+        # Top edge (TL->TR) is intentionally skipped: tools/fit_dash_motion.py measures
+        # the real monitor top bezel edge in screenshots, and a bright line there
+        # would be detected as the bezel.
+        tl, tr, br, bl = (QPointF(x, y) for x, y in self._local_quad)
+        painter.save()
+        painter.setPen(QPen(self._color_debug_border, 2.0, Qt.SolidLine))
+        painter.drawLine(bl, tl)
+        painter.drawLine(br, bl)
+        painter.drawLine(tr, br)
         painter.restore()
 
     def _draw_calibration_handles(self, painter: QPainter) -> None:
