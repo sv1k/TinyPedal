@@ -937,8 +937,13 @@ def project_to_monitor(
     cam: RearCameraParams,
     monitor_aspect: float = 16.0 / 9.0,
     fov_margin: float = 0.08,
+    extra_bottom_margin: float = 0.0,
 ) -> Tuple[float, float, bool]:
-    """Project rear-camera 3D coordinates to normalized monitor (u, v) in [0..1]."""
+    """Project rear-camera 3D coordinates to normalized monitor (u, v) in [0..1].
+
+    extra_bottom_margin keeps points below the monitor bottom "in view" so a marker
+    drawn above them (chevron over a roof) can still show its visible part.
+    """
     if z_cam <= 0.15:
         return 0.5, 0.5, False
 
@@ -950,7 +955,9 @@ def project_to_monitor(
 
     u = 0.5 + (x_cam / (z_cam * tan_half_h)) * 0.5
     v = 0.5 - (y_cam / (z_cam * tan_half_v)) * 0.5 + cam.horizon_offset
-    in_fov = (-fov_margin <= u <= 1.0 + fov_margin) and (-fov_margin <= v <= 1.0 + fov_margin)
+    in_fov = (-fov_margin <= u <= 1.0 + fov_margin) and (
+        -fov_margin <= v <= 1.0 + fov_margin + max(extra_bottom_margin, 0.0)
+    )
     return u, v, in_fov
 
 
@@ -1019,8 +1026,14 @@ class RearRadarTracker:
         monitor_aspect: float = 16.0 / 9.0,
         track_length: float = 0.0,
         now_time: float | None = None,
+        marker_overhang_v: float = 0.0,
     ) -> RearRadarFrame:
-        """Process one telemetry tick and return ranked targets + unified CAS-M3 side arrows."""
+        """Process one telemetry tick and return ranked targets + unified CAS-M3 side arrows.
+
+        marker_overhang_v: how far (normalized monitor height) the drawn marker reaches
+        above its roof pin. A car whose roof sits below the monitor bottom (e.g. player
+        cresting a hill) stays tracked while part of its marker would still be on screen.
+        """
         cfg = self.cfg
         now = player.elapsed_time if now_time is None else now_time
 
@@ -1194,7 +1207,9 @@ class RearRadarTracker:
 
             # Transform into virtual rear-mirror optical frame & project onto monitor
             x_cam, y_cam, z_cam = local_to_camera_frame(proj_left, proj_up, proj_rear, camera)
-            u, v, in_fov = project_to_monitor(x_cam, y_cam, z_cam, camera, monitor_aspect)
+            u, v, in_fov = project_to_monitor(
+                x_cam, y_cam, z_cam, camera, monitor_aspect, extra_bottom_margin=marker_overhang_v
+            )
             if not in_fov:
                 state.last_time = now
                 state.last_pos = opp.pos_xyz
