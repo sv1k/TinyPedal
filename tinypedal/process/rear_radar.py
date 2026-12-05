@@ -286,6 +286,7 @@ class RearRadarConfig:
 
     # Filtering, smoothing, hysteresis, multi-car caps
     max_tracked_vehicles: int = 3
+    rtg_max_vehicles: int = 5                 # RTG diamonds shown (own cap, independent of chevrons)
     ignore_pit_lane_vehicles: bool = True
     hairpin_track_distance_multiplier: float = 1.8
     faster_class_pace_ratio: float = 0.04
@@ -341,6 +342,7 @@ class RearRadarConfig:
             blind_spot_critical_side=max(float(wcfg.get("blind_spot_critical_side_range", 2.8)), 0.5),
             blind_spot_min_side=max(float(wcfg.get("blind_spot_minimum_side_range", 1.1)), 0.2),
             max_tracked_vehicles=max(int(wcfg.get("maximum_tracked_vehicles", 3)), 1),
+            rtg_max_vehicles=max(int(wcfg.get("rtg_maximum_vehicles", 5)), 1),
             ignore_pit_lane_vehicles=bool(wcfg.get("enable_ignore_pit_lane_vehicles", True)),
             hairpin_track_distance_multiplier=max(float(wcfg.get("hairpin_filter_distance_multiplier", 1.8)), 1.0),
             faster_class_pace_ratio=max(float(wcfg.get("faster_class_pace_difference_ratio", 0.04)), 0.01),
@@ -508,7 +510,7 @@ class RearRadarFrame:
     """Complete frame output consumed by the Qt painter & debug HUD."""
 
     targets: Tuple[TrackedTarget, ...] = ()
-    rtg_markers: Tuple[RtgMarker, ...] = ()  # nearest gap first, capped to max_tracked_vehicles
+    rtg_markers: Tuple[RtgMarker, ...] = ()  # nearest gap first, capped to rtg_max_vehicles
     blind_spot: BlindSpotState = BlindSpotState()
     side_arrows: SideArrowState = SideArrowState()
     primary_overtake_dir: int = OVERTAKE_NONE
@@ -1353,7 +1355,7 @@ class RearRadarTracker:
 
         return RearRadarFrame(
             targets=draw_ordered,
-            rtg_markers=tuple(rtg_candidates[: cfg.max_tracked_vehicles]),
+            rtg_markers=tuple(rtg_candidates[: cfg.rtg_max_vehicles]),
             blind_spot=BlindSpotState(
                 left_level=blind_left_level,
                 left_distance=blind_left_dist if blind_left_level else 0.0,

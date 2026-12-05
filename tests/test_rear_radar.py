@@ -368,7 +368,7 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
 
     def test_rtg_markers_reach_past_chevron_detection_range(self):
         """RTG diamonds show every car within the scale's time span, even 150-200m back with no chevron."""
-        cfg = RearRadarConfig(max_tracked_vehicles=3, rtg_scale_max=3.0)
+        cfg = RearRadarConfig(max_tracked_vehicles=3, rtg_max_vehicles=3, rtg_scale_max=3.0)
         plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=10.0)
 
         def car(slot: int, z: float, gap: float, in_pit: int = 0) -> VehicleSample:
@@ -385,11 +385,12 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         ]
         frame = RearRadarTracker(cfg).update(plr, opps, self.cam, now_time=10.0)
         self.assertEqual([t.slot_id for t in frame.targets], [1])
-        # Nearest gap first, capped to max_tracked_vehicles
+        # Nearest gap first, capped to rtg_max_vehicles (own cap, chevrons keep theirs)
         self.assertEqual([m.slot_id for m in frame.rtg_markers], [1, 6, 2])
         self.assertAlmostEqual(frame.rtg_markers[2].time_gap, 2.4)
 
-        frame5 = RearRadarTracker(RearRadarConfig(max_tracked_vehicles=5)).update(plr, opps, self.cam, now_time=10.0)
+        frame5 = RearRadarTracker(RearRadarConfig(max_tracked_vehicles=1)).update(plr, opps, self.cam, now_time=10.0)
+        self.assertEqual(len(frame5.targets), 1)
         self.assertEqual([m.slot_id for m in frame5.rtg_markers], [1, 6, 2, 3])
 
     def test_rtg_marker_glides_between_scoring_updates(self):
