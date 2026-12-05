@@ -452,6 +452,34 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         self.assertEqual(frame.side_arrows.left_mode, SIDE_ARROW_SIDE_BY_SIDE)
         self.assertEqual(frame.side_arrows.right_mode, SIDE_ARROW_SIDE_BY_SIDE)
 
+    def test_blind_spot_zone_is_measured_between_car_bodies(self):
+        """Zone limits are gaps between bodies: centre offset minus the assumed car size."""
+        cfg = RearRadarConfig(
+            side_entry_flash_time=0.0,
+            blind_spot_vehicle_length=5.0, blind_spot_vehicle_width=2.0,
+            blind_spot_ahead_gap=0.5, blind_spot_behind_gap=1.0,
+            blind_spot_side_gap=3.0, blind_spot_critical_side_gap=1.5,
+            blind_spot_max_side_overlap=0.9,
+        )
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=10.0)
+
+        def level(x, z):
+            opp = _make_vehicle(slot_id=5, driver="Side", pos=(x, 0.0, z), t=10.0)
+            return RearRadarTracker(cfg).update(plr, [opp], self.cam, now_time=10.0).blind_spot.left_level
+
+        # Side: centres 3.4 m apart = 1.4 m body gap (red), 3.6 m = 1.6 m gap (orange), 5.1 m = out
+        self.assertEqual(level(3.4, 0.0), BLIND_CRITICAL)
+        self.assertEqual(level(3.6, 0.0), BLIND_NEARBY)
+        self.assertEqual(level(5.1, 0.0), BLIND_NONE)
+        # Widths overlap by 1.0 m (> 0.9): the car is in line with me, not beside
+        self.assertEqual(level(1.0, 0.0), BLIND_NONE)
+        # Behind: nose 0.9 m off my tail is inside, 1.1 m is outside
+        self.assertEqual(level(3.0, 5.9), BLIND_CRITICAL)
+        self.assertEqual(level(3.0, 6.1), BLIND_NONE)
+        # Ahead: tail 0.4 m past my nose is inside, 0.6 m is outside
+        self.assertEqual(level(3.0, -5.4), BLIND_CRITICAL)
+        self.assertEqual(level(3.0, -5.6), BLIND_NONE)
+
     def test_three_wide_simultaneous_overtake_and_side_by_side_arrows(self):
         """3-wide: car overtaking on LEFT (flashing) + car side-by-side on RIGHT (steady) show both arrows."""
         cfg = RearRadarConfig(

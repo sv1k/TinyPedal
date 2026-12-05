@@ -274,12 +274,16 @@ class RearRadarConfig:
     lateral_velocity_source: str = LAT_VEL_FINITE_DIFF
     omega_compensation_sign: float = 1.0      # +1 standard right-hand, -1 inverted, 0 disabled
 
-    # Blind-spot / side-by-side overlap zone (meters, CG-to-CG)
-    blind_spot_ahead_distance: float = 4.8
-    blind_spot_behind_distance: float = 5.0
-    blind_spot_side_range: float = 4.5
-    blind_spot_critical_side: float = 2.8
-    blind_spot_min_side: float = 1.1
+    # Blind-spot / side-by-side zone, in meters of clear gap between the two car bodies.
+    # The game gives no car dimensions, so both cars are assumed to be
+    # blind_spot_vehicle_length x blind_spot_vehicle_width (LMU cars: 4.5-5.1 m x 1.9-2.05 m).
+    blind_spot_vehicle_length: float = 4.8
+    blind_spot_vehicle_width: float = 2.0
+    blind_spot_ahead_gap: float = 0.0        # their tail up to this far ahead of my nose
+    blind_spot_behind_gap: float = 0.2       # their nose up to this far behind my tail
+    blind_spot_side_gap: float = 2.5         # widest side gap that still shows the arrow
+    blind_spot_critical_side_gap: float = 0.8  # side gap at or below this is critical (red)
+    blind_spot_max_side_overlap: float = 0.9   # more width overlap than this = in line, not beside
     blind_spot_hold_time: float = 0.20
     # Side monitor: a car joining my side (anywhere from my front to rear bumper, from behind or
     # when I catch it) flashes the arrow for side_entry_flash_time, then the arrow stays steady.
@@ -338,11 +342,13 @@ class RearRadarConfig:
             overtake_min_offset=max(float(wcfg.get("overtake_minimum_lateral_offset", 0.45)), 0.05),
             lateral_velocity_source=str(wcfg.get("rear_radar_lateral_velocity_source", LAT_VEL_FINITE_DIFF)),
             omega_compensation_sign=float(wcfg.get("coriolis_compensation_sign", 1.0)),
-            blind_spot_ahead_distance=max(float(wcfg.get("blind_spot_ahead_distance", 4.8)), 0.5),
-            blind_spot_behind_distance=max(float(wcfg.get("blind_spot_behind_distance", 5.0)), 0.5),
-            blind_spot_side_range=max(float(wcfg.get("blind_spot_side_range", 4.5)), 1.0),
-            blind_spot_critical_side=max(float(wcfg.get("blind_spot_critical_side_range", 2.8)), 0.5),
-            blind_spot_min_side=max(float(wcfg.get("blind_spot_minimum_side_range", 1.1)), 0.2),
+            blind_spot_vehicle_length=max(float(wcfg.get("blind_spot_vehicle_length", 4.8)), 1.0),
+            blind_spot_vehicle_width=max(float(wcfg.get("blind_spot_vehicle_width", 2.0)), 0.5),
+            blind_spot_ahead_gap=max(float(wcfg.get("blind_spot_ahead_gap", 0.0)), -2.0),
+            blind_spot_behind_gap=max(float(wcfg.get("blind_spot_behind_gap", 0.2)), -2.0),
+            blind_spot_side_gap=max(float(wcfg.get("blind_spot_side_gap", 2.5)), 0.0),
+            blind_spot_critical_side_gap=max(float(wcfg.get("blind_spot_critical_side_gap", 0.8)), 0.0),
+            blind_spot_max_side_overlap=max(float(wcfg.get("blind_spot_maximum_side_overlap", 0.9)), 0.0),
             side_entry_flash_time=max(float(wcfg.get("side_entry_flash_duration", 1.5)), 0.0),
             overtake_arrow_faster_class_only=bool(wcfg.get("enable_overtake_arrow_faster_class_only", True)),
             max_tracked_vehicles=max(int(wcfg.get("maximum_tracked_vehicles", 3)), 1),
@@ -1077,10 +1083,14 @@ class RearRadarTracker:
                     continue
 
             # Check side-by-side blind-spot overlap zone (zero dead zone!)
-            if -cfg.blind_spot_ahead_distance <= cg_rear <= cfg.blind_spot_behind_distance:
+            # Zone limits are body-to-body gaps: centre offsets minus the assumed car size.
+            rear_gap = cg_rear - cfg.blind_spot_vehicle_length   # their nose behind my tail
+            front_gap = -cg_rear - cfg.blind_spot_vehicle_length  # their tail ahead of my nose
+            if front_gap <= cfg.blind_spot_ahead_gap and rear_gap <= cfg.blind_spot_behind_gap:
                 abs_lat = abs(cg_screen_x)
-                if cfg.blind_spot_min_side <= abs_lat <= cfg.blind_spot_side_range:
-                    level = BLIND_CRITICAL if abs_lat <= cfg.blind_spot_critical_side else BLIND_NEARBY
+                side_gap = abs_lat - cfg.blind_spot_vehicle_width  # negative = widths overlap
+                if -cfg.blind_spot_max_side_overlap <= side_gap <= cfg.blind_spot_side_gap:
+                    level = BLIND_CRITICAL if side_gap <= cfg.blind_spot_critical_side_gap else BLIND_NEARBY
                     if cg_screen_x < 0.0:
                         if level > blind_left_level or (level == blind_left_level and abs_lat < blind_left_dist):
                             blind_left_level = level
