@@ -2497,7 +2497,10 @@ class Realtime(Overlay):
         # would be detected as the bezel.
         tl, tr, br, bl = (QPointF(x, y) for x, y in self._local_quad)
         painter.save()
-        painter.setPen(QPen(self._color_debug_border, 2.0, Qt.SolidLine))
+        # Dashed: the gaps let tools/fit_dash_motion.py see the real screen edge behind the line
+        pen = QPen(self._color_debug_border, 2.0, Qt.CustomDashLine)
+        pen.setDashPattern([4.0, 8.0])
+        painter.setPen(pen)
         painter.drawLine(bl, tl)
         painter.drawLine(br, bl)
         painter.drawLine(tr, br)

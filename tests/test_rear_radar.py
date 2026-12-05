@@ -640,30 +640,73 @@ class TestCockpitMotionCompensator(unittest.TestCase):
         self.assertLess(abs(st_hill.dy_px), 0.5)
 
     def test_default_motion_model_matches_screenshot_fit(self):
-        """Defaults fitted to in-game screenshots: strong fast pitch lag, no dash roll, wide clamp."""
+        """Fitted model: pitch lag shifts the dash down/up, camber turns part of it sideways, no dash roll."""
         cfg = MotionCompensationConfig.from_wcfg(WIDGET_DEFAULT["rear_radar"])
-        self.assertAlmostEqual(cfg.horizon_pitch_gain, 1.6)
+        self.assertAlmostEqual(cfg.cockpit_vfov, 32.3)
+        self.assertAlmostEqual(cfg.horizon_pitch_gain, 0.8)
         self.assertAlmostEqual(cfg.horizon_roll_gain, 0.0)
-        self.assertAlmostEqual(cfg.horizon_filter_time, 0.15)
+        self.assertAlmostEqual(cfg.horizon_filter_time, 0.20)
         self.assertAlmostEqual(cfg.max_shift_px, 90.0)
 
-        # Crest: nose pitches down at 6 deg/s for 1s on a 1440p screen (elevation change + camber roll)
+        # Values stored by older builds must not mask the fitted constants
+        stale = MotionCompensationConfig.from_wcfg(
+            {"cockpit_vertical_fov": 50.0, "motion_pitch_gain": 1.6, "motion_roll_gain": 0.25, "motion_filter_time": 0.15}
+        )
+        self.assertEqual(stale, MotionCompensationConfig())
+
+        def crest(config: MotionCompensationConfig, roll_deg: float) -> MotionCompensationState:
+            # Nose pitches down at 6 deg/s on a 1440p screen while the car sits on constant camber
+            comp = CockpitMotionCompensator(config)
+            roll = math.radians(roll_deg)
+            comp.update(make_orientation_matrix_ypr(0.0, 0.0, roll), (0.0, 0.0, 0.0), 1440.0, now_time=0.0)
+            state = MotionCompensationState()
+            for i in range(1, 91):
+                t = i / 60.0
+                ori = make_orientation_matrix_ypr(0.0, math.radians(-6.0 * t), roll)
+                state = comp.update(ori, (0.0, 0.0, 0.0), 1440.0, now_time=t)
+            return state
+
+        focal = 720.0 / math.tan(math.radians(32.3 / 2.0))
+        flat = crest(cfg, 0.0)
+        # Steady lag = rate * filter time = 1.2 deg -> ~41.7 px down at 0.8 * 2486 px/rad
+        self.assertTrue(39.0 < flat.dy_px < 43.0, flat.dy_px)
+        self.assertAlmostEqual(flat.dx_px, 0.0, places=6)
+        self.assertEqual(flat.roll_deg, 0.0)
+
+        # Cambered slow corner with a dip (La Source, Corkscrew): the same lag also moves the dash sideways
+        camber = crest(cfg, 5.0)
+        self.assertAlmostEqual(camber.dx_px, camber.dy_px * math.sin(math.radians(5.0)), places=6)
+        self.assertGreater(camber.dx_px, 3.0)
+        self.assertLess(crest(cfg, -5.0).dx_px, -3.0)
+        self.assertEqual(camber.roll_deg, 0.0)
+
+        # Perspective: an off-centre monitor (929 px right, 535 px below centre) moves ~8% of dy sideways
+        self.assertAlmostEqual(flat.persp_xy, flat.dy_px / (focal * focal), places=9)
+        quad = [(2059.0, 1155.0), (2359.0, 1155.0), (2359.0, 1355.0), (2059.0, 1355.0)]
+        moved = apply_motion_to_quad(quad, flat, screen_center=(1280.0, 720.0))
+        mid_dx = sum(m[0] - q[0] for m, q in zip(moved, quad)) / 4.0
+        self.assertTrue(0.070 < mid_dx / flat.dy_px < 0.090, mid_dx / flat.dy_px)
+        for (mx, my), (qx, qy) in zip(moved, quad):
+            self.assertAlmostEqual(my - qy, flat.dy_px, places=6)
+        # A monitor centred under the screen centre gets no perspective side shift
+        centred = [(1130.0, 1155.0), (1430.0, 1155.0), (1430.0, 1355.0), (1130.0, 1355.0)]
+        moved_c = apply_motion_to_quad(centred, flat, screen_center=(1280.0, 720.0))
+        self.assertAlmostEqual(sum(m[0] - q[0] for m, q in zip(moved_c, centred)) / 4.0, 0.0, places=6)
+
+        # User trims scale the fitted model; side trim 0 restores vertical-only compensation
+        half = crest(MotionCompensationConfig(pitch_trim=0.5), 5.0)
+        self.assertAlmostEqual(half.dy_px, camber.dy_px * 0.5, places=6)
+        no_side = crest(MotionCompensationConfig(side_trim=0.0), 5.0)
+        self.assertAlmostEqual(no_side.dy_px, camber.dy_px, places=6)
+        self.assertEqual(no_side.dx_px, 0.0)
+        self.assertEqual(no_side.persp_xy, 0.0)
+
+        # A spin/crash is still bounded by the shift limit
         comp = CockpitMotionCompensator(cfg)
         comp.update(IDENTITY_MAT3, (0.0, 0.0, 0.0), 1440.0, now_time=0.0)
-        st = None
-        for i in range(1, 61):
-            t = i / 60.0
-            ori = make_orientation_matrix_ypr(0.0, math.radians(-6.0 * t), math.radians(4.0 * t))
-            st = comp.update(ori, (0.0, 0.0, 0.0), 1440.0, now_time=t)
-        # Steady lag = rate * time constant = 0.9 deg -> ~39 px down at 2470 px/rad (old model gave ~18 px)
-        self.assertTrue(34.0 < st.dy_px < 42.0, st.dy_px)
-        # Camber change no longer rotates the monitor (old roll gain moved it ~16 px per degree)
-        self.assertEqual(st.roll_deg, 0.0)
-
-        # Old clamp of 35 px would have cut this shift; a spin/crash is still bounded
-        m_crash = make_orientation_matrix_ypr(0.0, math.radians(-30.0), 0.0)
-        st_crash = comp.update(m_crash, (0.0, 0.0, 0.0), 1440.0, now_time=1.02)
+        st_crash = comp.update(make_orientation_matrix_ypr(0.0, math.radians(-30.0), 0.0), (0.0, 0.0, 0.0), 1440.0, now_time=0.02)
         self.assertAlmostEqual(st_crash.dy_px, 90.0)
+        self.assertLessEqual(abs(st_crash.persp_xy), 90.0 / (focal * focal) + 1e-12)
 
     def test_apply_motion_rotates_off_center_monitor_around_screen_center(self):
         # Right-side cockpit monitor offset to the right of screen center (960, 540)
