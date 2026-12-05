@@ -76,6 +76,11 @@ LAT_VEL_RAW = "Raw 3D Velocity"
 
 GRAVITY = 9.80665
 
+# RTG smoothing: snap instead of gliding on a raw jump (lap wrap, teleport, slot reuse)
+# or when the car comes back after being absent from the RTG range
+RTG_SNAP_JUMP = 0.5          # seconds of gap change in one update
+RTG_SNAP_ABSENT_TIME = 1.0   # seconds
+
 # Fallback WEC/endurance class speed tier (lower = faster class) used only when
 # estimated lap times have not yet differentiated classes (e.g. practice out-lap).
 CLASS_SPEED_TIER: Mapping[str, int] = {
@@ -240,7 +245,8 @@ class RearRadarConfig:
     max_detection_distance_faster_class: float = 100.0
     min_detection_distance: float = 0.25
     distance_scale_max: float = 80.0
-    ttc_scale_max: float = 3.0
+    rtg_scale_max: float = 3.0
+    rtg_smoothing_time: float = 0.25          # seconds (EMA time constant), 0 = off
 
     # Threat thresholds
     threat_mode: str = THREAT_MODE_SPEED_DELTA
@@ -280,6 +286,7 @@ class RearRadarConfig:
 
     # Filtering, smoothing, hysteresis, multi-car caps
     max_tracked_vehicles: int = 3
+    rtg_max_vehicles: int = 5                 # RTG diamonds shown (own cap, independent of chevrons)
     ignore_pit_lane_vehicles: bool = True
     hairpin_track_distance_multiplier: float = 1.8
     faster_class_pace_ratio: float = 0.04
@@ -303,7 +310,8 @@ class RearRadarConfig:
             ),
             min_detection_distance=max(float(wcfg.get("minimum_detection_distance", 0.25)), 0.05),
             distance_scale_max=max(float(wcfg.get("distance_scale_maximum", 80.0)), 10.0),
-            ttc_scale_max=max(float(wcfg.get("ttc_scale_maximum", 3.0)), 0.5),
+            rtg_scale_max=max(float(wcfg.get("rtg_scale_maximum", 3.0)), 0.5),
+            rtg_smoothing_time=max(float(wcfg.get("rtg_smoothing_time", 0.25)), 0.0),
             threat_mode=str(wcfg.get("rear_radar_threat_mode", THREAT_MODE_SPEED_DELTA)),
             caution_closing_speed_kph=max(float(wcfg.get("caution_closing_speed_kph", 10.0)), 0.5),
             critical_closing_speed_kph=max(float(wcfg.get("critical_closing_speed_kph", 20.0)), 1.0),
@@ -334,6 +342,7 @@ class RearRadarConfig:
             blind_spot_critical_side=max(float(wcfg.get("blind_spot_critical_side_range", 2.8)), 0.5),
             blind_spot_min_side=max(float(wcfg.get("blind_spot_minimum_side_range", 1.1)), 0.2),
             max_tracked_vehicles=max(int(wcfg.get("maximum_tracked_vehicles", 3)), 1),
+            rtg_max_vehicles=max(int(wcfg.get("rtg_maximum_vehicles", 5)), 1),
             ignore_pit_lane_vehicles=bool(wcfg.get("enable_ignore_pit_lane_vehicles", True)),
             hairpin_track_distance_multiplier=max(float(wcfg.get("hairpin_filter_distance_multiplier", 1.8)), 1.0),
             faster_class_pace_ratio=max(float(wcfg.get("faster_class_pace_difference_ratio", 0.04)), 0.01),
@@ -418,6 +427,17 @@ class VehicleSample:
     has_local_vel: bool = True
     local_rot: Vec3 = (0.0, 0.0, 0.0)     # (pitch_x, yaw_y, roll_z) rad/s
     local_accel: Vec3 = (0.0, 0.0, 0.0)   # (lat_x, vert_y, lgt_z) m/s^2
+    time_gap_behind: float = float("inf")  # Real time gap behind player (s), from LMU time into lap
+
+
+def real_time_gap_behind(plr_time_into: float, opp_time_into: float, plr_laptime: float) -> float:
+    """Real time gap (s) of a car behind the player, same as Vehicles module relativeGapBehind.
+
+    Wraps across the start/finish line using the player's estimated lap time.
+    """
+    if plr_laptime <= 0.0 or not isfinite(plr_time_into) or not isfinite(opp_time_into):
+        return float("inf")
+    return (plr_time_into - opp_time_into) % plr_laptime
 
 
 @dataclass
@@ -442,6 +462,7 @@ class TrackedTarget:
     rank: int = 0            # 0 = highest-priority threat
     proximity_scale: float = 1.0  # Smooth icon scale factor [0.65 .. 1.35]
     is_yellow: bool = False
+    time_gap: float = float("inf")  # Real time gap behind player (s) for the RTG scale
     # Diagnostic breakdown (displayed in real-time Debug Window)
     raw_lateral_speed: float = 0.0
     corr_lateral_speed: float = 0.0
@@ -476,10 +497,20 @@ class SideArrowState:
 
 
 @dataclass(frozen=True)
+class RtgMarker:
+    """One car on the RTG (real time gap) scale. Independent of chevron detection range & camera FOV."""
+
+    slot_id: int
+    vehicle_class: str
+    time_gap: float  # seconds behind the player
+
+
+@dataclass(frozen=True)
 class RearRadarFrame:
     """Complete frame output consumed by the Qt painter & debug HUD."""
 
     targets: Tuple[TrackedTarget, ...] = ()
+    rtg_markers: Tuple[RtgMarker, ...] = ()  # nearest gap first, capped to rtg_max_vehicles
     blind_spot: BlindSpotState = BlindSpotState()
     side_arrows: SideArrowState = SideArrowState()
     primary_overtake_dir: int = OVERTAKE_NONE
@@ -502,6 +533,9 @@ class _SlotFilterState:
         "ema_v_lat_raw",
         "ema_v_lat_corr",
         "ema_v_lat_fd",
+        "ema_rtg",
+        "rtg_raw",
+        "rtg_time",
         "vel_initialized",
         "fd_initialized",
         "threat_level",
@@ -522,6 +556,9 @@ class _SlotFilterState:
         self.ema_v_lat_raw = 0.0
         self.ema_v_lat_corr = 0.0
         self.ema_v_lat_fd = 0.0
+        self.ema_rtg = 0.0
+        self.rtg_raw = 0.0
+        self.rtg_time = -1.0  # last update time of the RTG filter, < 0 = not initialized
         self.vel_initialized = False
         self.fd_initialized = False
         self.threat_level = THREAT_SAFE
@@ -984,6 +1021,7 @@ class RearRadarTracker:
 
         seen_slots: set[int] = set()
         candidates: list[TrackedTarget] = []
+        rtg_candidates: list[RtgMarker] = []
 
         blind_left_level = BLIND_NONE
         blind_left_dist = 999.0
@@ -1001,6 +1039,14 @@ class RearRadarTracker:
             slot_id = opp.slot_id
             seen_slots.add(slot_id)
             state = self._get_or_update_slot(slot_id, opp.driver_name, now, opp.pos_xyz)
+
+            # RTG scale covers every car within the scale's time span, however far back it is
+            # (3 s is 150-250 m at speed, well past the chevron detection range)
+            if 0.0 <= opp.time_gap_behind <= cfg.rtg_scale_max + RTG_SNAP_JUMP:
+                time_gap = self._smooth_rtg(state, opp.time_gap_behind, now)
+                if time_gap <= cfg.rtg_scale_max:
+                    rtg_candidates.append(RtgMarker(slot_id, opp.vehicle_class, time_gap))
+
             dt_slot = now - state.last_time
 
             opp_ori = opp.ori_matrix if is_valid_orientation_matrix(opp.ori_matrix) else IDENTITY_MAT3
@@ -1213,6 +1259,7 @@ class RearRadarTracker:
                     urgency=urgency,
                     proximity_scale=prox_scale,
                     is_yellow=opp.is_yellow,
+                    time_gap=opp.time_gap_behind,
                     raw_lateral_speed=state.ema_v_lat_raw,
                     corr_lateral_speed=state.ema_v_lat_corr,
                     fd_lateral_speed=state.ema_v_lat_fd,
@@ -1304,8 +1351,11 @@ class RearRadarTracker:
         # Painter's algorithm order: lowest priority / furthest first, #1 threat last (drawn on top)
         draw_ordered = tuple(reversed(top_targets))
 
+        rtg_candidates.sort(key=lambda m: m.time_gap)
+
         return RearRadarFrame(
             targets=draw_ordered,
+            rtg_markers=tuple(rtg_candidates[: cfg.rtg_max_vehicles]),
             blind_spot=BlindSpotState(
                 left_level=blind_left_level,
                 left_distance=blind_left_dist if blind_left_level else 0.0,
@@ -1328,6 +1378,24 @@ class RearRadarTracker:
             debug_targets=debug_targets,
             player_yaw_rate=player.local_rot[1],
         )
+
+    def _smooth_rtg(self, state: _SlotFilterState, raw_gap: float, now: float) -> float:
+        """dt-aware EMA of the stepped (~5 Hz scoring) real time gap, snapping on jumps or re-entry."""
+        tau = self.cfg.rtg_smoothing_time
+        dt = now - state.rtg_time
+        if (
+            state.rtg_time < 0.0
+            or tau <= 1e-4
+            or dt < 0.0
+            or dt > RTG_SNAP_ABSENT_TIME
+            or abs(raw_gap - state.rtg_raw) > RTG_SNAP_JUMP
+        ):
+            state.ema_rtg = raw_gap
+        else:
+            state.ema_rtg += (1.0 - exp(-min(dt, 0.25) / tau)) * (raw_gap - state.ema_rtg)
+        state.rtg_raw = raw_gap
+        state.rtg_time = now
+        return state.ema_rtg
 
     def _get_or_update_slot(
         self, slot_id: int, driver_name: str, now: float, pos: Vec3
@@ -1646,6 +1714,7 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
                 urgency=80.0,
                 rank=0,
                 proximity_scale=0.72 + 0.58 * p,
+                time_gap=dist1 / 62.0,
             )
         )
     elif phase < 11.0:
@@ -1676,6 +1745,7 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
             urgency=40.0,
             rank=1,
             proximity_scale=0.92,
+            time_gap=dist2 / 58.0,
         )
     )
 
@@ -1700,6 +1770,7 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
             urgency=12.0,
             rank=2,
             proximity_scale=0.72,
+            time_gap=dist3 / 55.0,
         )
     )
 
@@ -1744,8 +1815,15 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
         right_mode = SIDE_ARROW_SIDE_BY_SIDE
         right_cls = blind_right_cls
 
+    rtg_max = config.rtg_scale_max if config else 3.0
+    rtg_markers = sorted(
+        (RtgMarker(t.slot_id, t.vehicle_class, t.time_gap) for t in targets if t.time_gap <= rtg_max),
+        key=lambda m: m.time_gap,
+    )
+
     return RearRadarFrame(
         targets=tuple(reversed(targets)),
+        rtg_markers=tuple(rtg_markers),
         blind_spot=BlindSpotState(
             left_level=blind_left,
             left_distance=2.1 if blind_left else 0.0,

@@ -54,6 +54,7 @@ from tinypedal.process.rear_radar import (
     mat3_t_mul_vec,
     project_to_monitor,
     read_lmu_mirror_settings,
+    real_time_gap_behind,
 )
 from tinypedal.setting.default_rear_radar import (
     DEFAULT_QUAD,
@@ -352,6 +353,83 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         frame_c = tracker_c.update(plr, [opp_center], self.cam, now_time=5.0)
         self.assertEqual(frame_c.targets[0].threat_level, THREAT_CRITICAL)
         self.assertEqual(frame_c.primary_overtake_dir, OVERTAKE_NONE)
+
+    def test_real_time_gap_behind_wraps_lap_and_reaches_target(self):
+        self.assertAlmostEqual(real_time_gap_behind(50.0, 48.8, 120.0), 1.2, places=6)
+        # Car behind still on previous lap side of start/finish line
+        self.assertAlmostEqual(real_time_gap_behind(0.5, 119.0, 120.0), 1.5, places=6)
+        self.assertEqual(real_time_gap_behind(10.0, 9.0, 0.0), float("inf"))
+
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=10.0)
+        opp = _make_vehicle(slot_id=1, driver="Gap", pos=(0.0, 0.0, 30.0), t=10.0)
+        opp = VehicleSample(**{**opp.__dict__, "time_gap_behind": 0.62})
+        frame = RearRadarTracker(self.cfg).update(plr, [opp], self.cam, now_time=10.0)
+        self.assertAlmostEqual(frame.targets[0].time_gap, 0.62, places=6)
+
+    def test_rtg_markers_reach_past_chevron_detection_range(self):
+        """RTG diamonds show every car within the scale's time span, even 150-200m back with no chevron."""
+        cfg = RearRadarConfig(max_tracked_vehicles=3, rtg_max_vehicles=3, rtg_scale_max=3.0)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=10.0)
+
+        def car(slot: int, z: float, gap: float, in_pit: int = 0) -> VehicleSample:
+            base = _make_vehicle(slot_id=slot, driver=f"D{slot}", pos=(0.0, 0.0, z), in_pit=in_pit, t=10.0)
+            return VehicleSample(**{**base.__dict__, "time_gap_behind": gap})
+
+        opps = [
+            car(1, 30.0, 0.55),            # in chevron range
+            car(2, 150.0, 2.4),            # beyond the 80m chevron range, inside the 3s scale
+            car(3, 195.0, 2.95),           # ~200m back, still on the scale
+            car(4, 240.0, 3.6),            # past the scale
+            car(5, 60.0, 1.1, in_pit=1),   # pit lane traffic is ignored
+            car(6, 110.0, 1.8),
+        ]
+        frame = RearRadarTracker(cfg).update(plr, opps, self.cam, now_time=10.0)
+        self.assertEqual([t.slot_id for t in frame.targets], [1])
+        # Nearest gap first, capped to rtg_max_vehicles (own cap, chevrons keep theirs)
+        self.assertEqual([m.slot_id for m in frame.rtg_markers], [1, 6, 2])
+        self.assertAlmostEqual(frame.rtg_markers[2].time_gap, 2.4)
+
+        frame5 = RearRadarTracker(RearRadarConfig(max_tracked_vehicles=1)).update(plr, opps, self.cam, now_time=10.0)
+        self.assertEqual(len(frame5.targets), 1)
+        self.assertEqual([m.slot_id for m in frame5.rtg_markers], [1, 6, 2, 3])
+
+    def test_rtg_marker_glides_between_scoring_updates(self):
+        """Stepped ~5 Hz scoring gap glides at 60 Hz, snaps on a big jump, and passes through when disabled."""
+        tick, step_interval, close_rate = 1.0 / 60.0, 0.2, 0.2  # gap closing 0.2 s per second
+        raw_step = close_rate * step_interval
+
+        def run(cfg: RearRadarConfig, gaps_at) -> list[tuple[float, float]]:
+            tracker = RearRadarTracker(cfg)
+            out = []
+            for i in range(int(3.0 / tick)):
+                now = 10.0 + i * tick
+                raw = gaps_at(i * tick)
+                plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=now)
+                base = _make_vehicle(slot_id=1, driver="D1", pos=(0.0, 0.0, 150.0), t=now)
+                opp = VehicleSample(**{**base.__dict__, "time_gap_behind": raw})
+                frame = tracker.update(plr, [opp], self.cam, now_time=now)
+                self.assertEqual(len(frame.rtg_markers), 1)
+                out.append((raw, frame.rtg_markers[0].time_gap))
+            return out
+
+        def stepped(t: float) -> float:
+            return 2.5 - close_rate * step_interval * math.floor(t / step_interval)
+
+        out = run(RearRadarConfig(rtg_smoothing_time=0.25), stepped)
+        self.assertAlmostEqual(out[0][1], out[0][0])  # first sample snaps
+        deltas = [b[1] - a[1] for a, b in zip(out, out[1:])]
+        self.assertTrue(all(d <= 1e-9 for d in deltas))  # monotone glide toward the closing gap
+        self.assertLess(max(-d for d in deltas), raw_step / 4.0)
+        self.assertLess(out[-1][1] - (2.5 - close_rate * 3.0), 0.08)  # bounded lag behind the true gap
+
+        # Raw jump > 0.5 s (lap wrap / slot reuse) snaps instead of gliding
+        out = run(RearRadarConfig(rtg_smoothing_time=0.25), lambda t: 0.6 if t < 1.0 else 2.4)
+        jump_idx = next(i for i, (raw, _) in enumerate(out) if raw == 2.4)
+        self.assertAlmostEqual(out[jump_idx][1], 2.4)
+
+        # Smoothing time 0 passes the raw value through
+        out = run(RearRadarConfig(rtg_smoothing_time=0.0), stepped)
+        self.assertTrue(all(abs(raw - shown) < 1e-12 for raw, shown in out))
 
     def test_matched_speed_straight_staggered_never_triggers_false_overtake(self):
         """Regression: car 8m behind at same speed staggered 1.2m left must NOT trigger dive arrow."""

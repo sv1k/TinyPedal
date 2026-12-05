@@ -107,6 +107,7 @@ from ..process.rear_radar import (
     local_to_camera_frame,
     project_to_monitor,
     read_lmu_mirror_settings,
+    real_time_gap_behind,
 )
 from ..setting.default_rear_radar import DEFAULT_QUAD, new_rear_radar_profile
 from ..userfile.rear_radar_log import RearRadarSessionRecorder, serialize_frame_record
@@ -118,6 +119,16 @@ CORNER_LABELS = ("TL", "TR", "BR", "BL")
 QUAD_PADDING_PX = 18
 HANDLE_RADIUS_PX = 10
 HANDLE_HIT_RADIUS_PX = 18
+
+# Scale geometry in normalized monitor v (0 = top, 1 = bottom): v = zero_v - value * v_per_unit.
+# Measured from the in-game Bosch display of the McLaren 720S GT3 Evo, so overlay ticks
+# and diamonds sit on the printed scale marks for any configured maximum or step.
+DISTANCE_SCALE_ZERO_V = 0.850
+DISTANCE_SCALE_V_PER_M = 0.00772
+RTG_SCALE_ZERO_V = 0.855
+RTG_SCALE_V_PER_S = 0.2266
+SCALE_MIN_V = 0.02  # ticks/diamonds outside the monitor are not drawn
+SCALE_MAX_V = 0.98
 
 
 def _event_pos(event) -> QPointF:
@@ -1175,6 +1186,8 @@ class Realtime(Overlay):
             veh_read.acceleration_longitudinal(),
         )
         plr_elapsed = tim_read.elapsed()
+        plr_laptime = tim_read.estimated_laptime()
+        plr_time_into = tim_read.estimated_time_into()
 
         if update_motion:
             self._motion_state = self._motion_comp.update(
@@ -1196,7 +1209,7 @@ class Realtime(Overlay):
             local_vel=plr_vel,
             speed=veh_read.speed(),
             lap_distance=lap_read.distance(),
-            estimated_laptime=tim_read.estimated_laptime(),
+            estimated_laptime=plr_laptime,
             is_yellow=False,
             has_local_vel=not is_acc,
             local_rot=plr_rot,
@@ -1252,6 +1265,9 @@ class Realtime(Overlay):
                     estimated_laptime=est_lap,
                     is_yellow=is_yellow,
                     has_local_vel=not is_acc,
+                    time_gap_behind=real_time_gap_behind(
+                        plr_time_into, tim_read.estimated_time_into(idx), plr_laptime
+                    ),
                 )
             )
 
@@ -1476,7 +1492,7 @@ class Realtime(Overlay):
         return path
 
     def _rebuild_flat_caches_if_needed(self) -> None:
-        """Pre-render flat static distance/TTC scale sheet and LCD scanline overlay once per aspect/config."""
+        """Pre-render flat static distance/RTG scale sheet and LCD scanline overlay once per aspect/config."""
         sheet_w = self._lcd_width if self._lcd_enabled else 1024
         sheet_h = max(int(round(sheet_w / max(self._monitor_aspect, 0.5))), 72)
         self._lcd_size = (sheet_w, sheet_h)
@@ -1507,7 +1523,7 @@ class Realtime(Overlay):
         else:
             self._lcd_scanline_pixmap = None
 
-        if not self.wcfg["show_distance_scale"] and not self.wcfg["show_ttc_scale"]:
+        if not self.wcfg["show_distance_scale"] and not self.wcfg["show_rtg_scale"]:
             self._flat_scale_pixmap = None
             self._flat_scale_key = None
             return
@@ -1520,9 +1536,9 @@ class Realtime(Overlay):
             bool(self.wcfg["show_distance_scale"]),
             float(self.wcfg["distance_scale_maximum"]),
             float(self.wcfg["distance_scale_step"]),
-            bool(self.wcfg["show_ttc_scale"]),
-            float(self.wcfg["ttc_scale_maximum"]),
-            float(self.wcfg["ttc_scale_step"]),
+            bool(self.wcfg["show_rtg_scale"]),
+            float(self.wcfg["rtg_scale_maximum"]),
+            float(self.wcfg["rtg_scale_step"]),
         )
         if key == self._flat_scale_key and self._flat_scale_pixmap is not None:
             return
@@ -1540,10 +1556,6 @@ class Realtime(Overlay):
         scale_font.setPixelSize(max(int(round(sheet_h * 0.062)), 9))
         sp.setFont(scale_font)
         fm = QFontMetrics(scale_font)
-
-        top_y = sheet_h * 0.08
-        bot_y = sheet_h * 0.90
-        span_y = bot_y - top_y
 
         outline_w = max(sheet_h * 0.010, 1.5)
         fg_w = max(sheet_h * 0.005, 1.0)
@@ -1579,8 +1591,11 @@ class Realtime(Overlay):
             label_x = sheet_w * 0.042
             val = 0.0
             while val <= max_d + 1e-4:
-                frac = val / max_d
-                y = bot_y - frac * span_y
+                v = DISTANCE_SCALE_ZERO_V - val * DISTANCE_SCALE_V_PER_M
+                if not SCALE_MIN_V <= v <= SCALE_MAX_V:
+                    val += step_d
+                    continue
+                y = sheet_h * v
                 sp.setPen(outline_pen)
                 sp.drawLine(QPointF(tick_x0, y), QPointF(tick_x1, y))
                 sp.setPen(fg_pen)
@@ -1593,17 +1608,20 @@ class Realtime(Overlay):
             draw_outlined_text(tick_x0, sheet_h * 0.965, "m", align_right=False)
             sp.setFont(scale_font)
 
-        # Right scale: TTC [s] (0 at bottom -> max at top)
-        if self.wcfg["show_ttc_scale"]:
-            max_t = max(float(self.wcfg["ttc_scale_maximum"]), 0.5)
-            step_t = max(float(self.wcfg["ttc_scale_step"]), 0.25)
+        # Right scale: RTG real time gap [s] (0 at bottom -> max at top)
+        if self.wcfg["show_rtg_scale"]:
+            max_t = max(float(self.wcfg["rtg_scale_maximum"]), 0.5)
+            step_t = max(float(self.wcfg["rtg_scale_step"]), 0.25)
             tick_x1 = sheet_w * 0.988
             tick_x0 = sheet_w * 0.968
             label_x = sheet_w * 0.956
             val = 0.0
             while val <= max_t + 1e-4:
-                frac = val / max_t
-                y = bot_y - frac * span_y
+                v = RTG_SCALE_ZERO_V - val * RTG_SCALE_V_PER_S
+                if not SCALE_MIN_V <= v <= SCALE_MAX_V:
+                    val += step_t
+                    continue
+                y = sheet_h * v
                 sp.setPen(outline_pen)
                 sp.drawLine(QPointF(tick_x0, y), QPointF(tick_x1, y))
                 sp.setPen(fg_pen)
@@ -1614,7 +1632,7 @@ class Realtime(Overlay):
             unit_font = QFont(scale_font)
             unit_font.setPixelSize(max(int(round(sheet_h * 0.048)), 8))
             sp.setFont(unit_font)
-            draw_outlined_text(tick_x1, sheet_h * 0.965, "TTC[s]", align_right=True)
+            draw_outlined_text(tick_x1, sheet_h * 0.965, "RTG[s]", align_right=True)
 
         sp.end()
         self._flat_scale_pixmap = sheet
@@ -2113,8 +2131,8 @@ class Realtime(Overlay):
         """Draw scale pips, tracked target markers, and unified CAS-M3 left/right side arrows."""
         frame = self._frame
 
-        if self.wcfg["show_scale_pips"] and frame.targets:
-            self._draw_scale_pips(painter, map_pt, frame.targets, stroke_scale)
+        if self.wcfg["show_scale_pips"] and (frame.targets or frame.rtg_markers):
+            self._draw_scale_pips(painter, map_pt, frame, stroke_scale)
 
         for target in frame.targets:
             self._draw_target_marker(painter, map_pt, target, stroke_scale, lcd_buf_h)
@@ -2164,54 +2182,56 @@ class Realtime(Overlay):
         self,
         painter: QPainter,
         map_pt: Callable[[float, float], QPointF],
-        targets: Sequence[TrackedTarget],
+        frame: RearRadarFrame,
         stroke_scale: float,
     ) -> None:
-        """Draw live distance & TTC pips along left and right scales."""
+        """Draw live distance & RTG (real time gap) diamonds along left and right scales.
+
+        Diamonds always use the car's class color (never threat color), so classes
+        stay distinguishable on both scales. Distance diamonds follow the tracked
+        chevron targets; RTG diamonds follow frame.rtg_markers, which reach past the
+        chevron detection range.
+        """
         max_d = max(float(self.wcfg["distance_scale_maximum"]), 10.0)
-        max_t = max(float(self.wcfg["ttc_scale_maximum"]), 0.5)
-        top_v = 0.08
-        bot_v = 0.90
-        span_v = bot_v - top_v
+        max_t = max(float(self.wcfg["rtg_scale_maximum"]), 0.5)
 
         outline_pen = QPen(self._color_outline, max(self._outline_width * 0.65 * stroke_scale, 1.0))
         outline_pen.setJoinStyle(Qt.MiterJoin)
 
-        for target in targets:
-            is_primary = target.rank == 0
-            alpha = 1.0 if is_primary else self._secondary_opacity
-            fill = self._threat_color(target.threat_level)
-            size_u = 0.017 if is_primary else 0.012
-            size_v = size_u * self._monitor_aspect
+        def diamond(center_u: float, v_pos: float, half_u: float, half_v: float) -> QPolygonF:
+            return self._poly(map_pt, (
+                (center_u, v_pos - half_v),
+                (center_u + half_u, v_pos),
+                (center_u, v_pos + half_v),
+                (center_u - half_u, v_pos),
+            ))
 
+        def draw(class_name: str, is_primary: bool, v_pos: float, on_left: bool) -> None:
+            if not SCALE_MIN_V <= v_pos <= SCALE_MAX_V:
+                return
+            fill, _ = self._class_style(class_name)
+            size_u = 0.0221 if is_primary else 0.0156
+            half_u = size_u * 0.8
+            half_v = size_u * self._monitor_aspect * 0.8
+            center_u = (0.008 + half_u) if on_left else (0.992 - half_u)
             painter.save()
-            painter.setOpacity(alpha)
+            painter.setOpacity(1.0 if is_primary else self._secondary_opacity)
             painter.setPen(outline_pen)
             painter.setBrush(QBrush(fill))
-
-            if 0.0 <= target.distance <= max_d:
-                frac = min(max(target.distance / max_d, 0.0), 1.0)
-                v_pos = bot_v - frac * span_v
-                u_base = 0.008
-                pip = self._poly(map_pt, (
-                    (u_base, v_pos - size_v * 0.75),
-                    (u_base + size_u * 1.4, v_pos),
-                    (u_base, v_pos + size_v * 0.75),
-                ))
-                painter.drawPolygon(pip)
-
-            if isfinite(target.ttc) and 0.0 <= target.ttc <= max_t:
-                frac = min(max(target.ttc / max_t, 0.0), 1.0)
-                v_pos = bot_v - frac * span_v
-                u_base = 0.992
-                pip = self._poly(map_pt, (
-                    (u_base, v_pos - size_v * 0.75),
-                    (u_base - size_u * 1.4, v_pos),
-                    (u_base, v_pos + size_v * 0.75),
-                ))
-                painter.drawPolygon(pip)
-
+            painter.drawPolygon(diamond(center_u, v_pos, half_u, half_v))
             painter.restore()
+
+        for target in frame.targets:
+            if 0.0 <= target.distance <= max_d:
+                v_pos = DISTANCE_SCALE_ZERO_V - target.distance * DISTANCE_SCALE_V_PER_M
+                draw(target.vehicle_class, target.rank == 0, v_pos, on_left=True)
+
+        # Nearest gap is drawn last (on top) and at full size
+        for idx in range(len(frame.rtg_markers) - 1, -1, -1):
+            marker = frame.rtg_markers[idx]
+            if 0.0 <= marker.time_gap <= max_t:
+                v_pos = RTG_SCALE_ZERO_V - marker.time_gap * RTG_SCALE_V_PER_S
+                draw(marker.vehicle_class, idx == 0, v_pos, on_left=False)
 
     def _draw_target_marker(
         self,

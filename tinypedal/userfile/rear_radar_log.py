@@ -108,6 +108,7 @@ def serialize_frame_record(
             "elt": _r(opp.estimated_laptime, 2),
             "yel": opp.is_yellow,
             "hlv": opp.has_local_vel,
+            "rtg": _r(opp.time_gap_behind, 3),
         })
 
     target_rows = [
@@ -125,6 +126,7 @@ def serialize_frame_record(
             "vl_fd": _r(t.fd_lateral_speed, 3),
             "xp": _r(t.predicted_lateral, 3),
             "ttc": _r(t.ttc, 3),
+            "rtg": _r(t.time_gap, 3),
             "u": _r(t.u, 4),
             "v": _r(t.v, 4),
             "dv": _r(t.display_v, 4),
@@ -460,6 +462,7 @@ def frame_record_to_samples(
                 estimated_laptime=float(o.get("elt", 120.0)),
                 is_yellow=bool(o.get("yel", False)),
                 has_local_vel=bool(o.get("hlv", True)),
+                time_gap_behind=float("inf") if o.get("rtg") is None else float(o["rtg"]),
             )
         )
 
