@@ -120,6 +120,16 @@ QUAD_PADDING_PX = 18
 HANDLE_RADIUS_PX = 10
 HANDLE_HIT_RADIUS_PX = 18
 
+# Scale geometry in normalized monitor v (0 = top, 1 = bottom): v = zero_v - value * v_per_unit.
+# Measured from the in-game Bosch display of the McLaren 720S GT3 Evo, so overlay ticks
+# and diamonds sit on the printed scale marks for any configured maximum or step.
+DISTANCE_SCALE_ZERO_V = 0.850
+DISTANCE_SCALE_V_PER_M = 0.00772
+RTG_SCALE_ZERO_V = 0.855
+RTG_SCALE_V_PER_S = 0.2266
+SCALE_MIN_V = 0.02  # ticks/diamonds outside the monitor are not drawn
+SCALE_MAX_V = 0.98
+
 
 def _event_pos(event) -> QPointF:
     """PySide2 / PySide6 safe local mouse position."""
@@ -1517,10 +1527,6 @@ class Realtime(Overlay):
         sp.setFont(scale_font)
         fm = QFontMetrics(scale_font)
 
-        top_y = sheet_h * 0.08
-        bot_y = sheet_h * 0.90
-        span_y = bot_y - top_y
-
         outline_w = max(sheet_h * 0.010, 1.5)
         fg_w = max(sheet_h * 0.005, 1.0)
         outline_pen = QPen(self._color_scale_outline, outline_w, Qt.SolidLine, Qt.FlatCap)
@@ -1555,8 +1561,11 @@ class Realtime(Overlay):
             label_x = sheet_w * 0.042
             val = 0.0
             while val <= max_d + 1e-4:
-                frac = val / max_d
-                y = bot_y - frac * span_y
+                v = DISTANCE_SCALE_ZERO_V - val * DISTANCE_SCALE_V_PER_M
+                if not SCALE_MIN_V <= v <= SCALE_MAX_V:
+                    val += step_d
+                    continue
+                y = sheet_h * v
                 sp.setPen(outline_pen)
                 sp.drawLine(QPointF(tick_x0, y), QPointF(tick_x1, y))
                 sp.setPen(fg_pen)
@@ -1578,8 +1587,11 @@ class Realtime(Overlay):
             label_x = sheet_w * 0.956
             val = 0.0
             while val <= max_t + 1e-4:
-                frac = val / max_t
-                y = bot_y - frac * span_y
+                v = RTG_SCALE_ZERO_V - val * RTG_SCALE_V_PER_S
+                if not SCALE_MIN_V <= v <= SCALE_MAX_V:
+                    val += step_t
+                    continue
+                y = sheet_h * v
                 sp.setPen(outline_pen)
                 sp.drawLine(QPointF(tick_x0, y), QPointF(tick_x1, y))
                 sp.setPen(fg_pen)
@@ -2152,9 +2164,6 @@ class Realtime(Overlay):
         """
         max_d = max(float(self.wcfg["distance_scale_maximum"]), 10.0)
         max_t = max(float(self.wcfg["rtg_scale_maximum"]), 0.5)
-        top_v = 0.08
-        bot_v = 0.90
-        span_v = bot_v - top_v
 
         outline_pen = QPen(self._color_outline, max(self._outline_width * 0.65 * stroke_scale, 1.0))
         outline_pen.setJoinStyle(Qt.MiterJoin)
@@ -2167,12 +2176,13 @@ class Realtime(Overlay):
                 (center_u - half_u, v_pos),
             ))
 
-        def draw(class_name: str, is_primary: bool, frac: float, on_left: bool) -> None:
+        def draw(class_name: str, is_primary: bool, v_pos: float, on_left: bool) -> None:
+            if not SCALE_MIN_V <= v_pos <= SCALE_MAX_V:
+                return
             fill, _ = self._class_style(class_name)
             size_u = 0.017 if is_primary else 0.012
             half_u = size_u * 0.8
             half_v = size_u * self._monitor_aspect * 0.8
-            v_pos = bot_v - min(max(frac, 0.0), 1.0) * span_v
             center_u = (0.008 + half_u) if on_left else (0.992 - half_u)
             painter.save()
             painter.setOpacity(1.0 if is_primary else self._secondary_opacity)
@@ -2183,13 +2193,15 @@ class Realtime(Overlay):
 
         for target in frame.targets:
             if 0.0 <= target.distance <= max_d:
-                draw(target.vehicle_class, target.rank == 0, target.distance / max_d, on_left=True)
+                v_pos = DISTANCE_SCALE_ZERO_V - target.distance * DISTANCE_SCALE_V_PER_M
+                draw(target.vehicle_class, target.rank == 0, v_pos, on_left=True)
 
         # Nearest gap is drawn last (on top) and at full size
         for idx in range(len(frame.rtg_markers) - 1, -1, -1):
             marker = frame.rtg_markers[idx]
             if 0.0 <= marker.time_gap <= max_t:
-                draw(marker.vehicle_class, idx == 0, marker.time_gap / max_t, on_left=False)
+                v_pos = RTG_SCALE_ZERO_V - marker.time_gap * RTG_SCALE_V_PER_S
+                draw(marker.vehicle_class, idx == 0, v_pos, on_left=False)
 
     def _draw_target_marker(
         self,
