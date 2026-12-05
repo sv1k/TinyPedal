@@ -76,6 +76,11 @@ LAT_VEL_RAW = "Raw 3D Velocity"
 
 GRAVITY = 9.80665
 
+# RTG smoothing: snap instead of gliding on a raw jump (lap wrap, teleport, slot reuse)
+# or when the car comes back after being absent from the RTG range
+RTG_SNAP_JUMP = 0.5          # seconds of gap change in one update
+RTG_SNAP_ABSENT_TIME = 1.0   # seconds
+
 # Fallback WEC/endurance class speed tier (lower = faster class) used only when
 # estimated lap times have not yet differentiated classes (e.g. practice out-lap).
 CLASS_SPEED_TIER: Mapping[str, int] = {
@@ -241,6 +246,7 @@ class RearRadarConfig:
     min_detection_distance: float = 0.25
     distance_scale_max: float = 80.0
     rtg_scale_max: float = 3.0
+    rtg_smoothing_time: float = 0.25          # seconds (EMA time constant), 0 = off
 
     # Threat thresholds
     threat_mode: str = THREAT_MODE_SPEED_DELTA
@@ -304,6 +310,7 @@ class RearRadarConfig:
             min_detection_distance=max(float(wcfg.get("minimum_detection_distance", 0.25)), 0.05),
             distance_scale_max=max(float(wcfg.get("distance_scale_maximum", 80.0)), 10.0),
             rtg_scale_max=max(float(wcfg.get("rtg_scale_maximum", 3.0)), 0.5),
+            rtg_smoothing_time=max(float(wcfg.get("rtg_smoothing_time", 0.25)), 0.0),
             threat_mode=str(wcfg.get("rear_radar_threat_mode", THREAT_MODE_SPEED_DELTA)),
             caution_closing_speed_kph=max(float(wcfg.get("caution_closing_speed_kph", 10.0)), 0.5),
             critical_closing_speed_kph=max(float(wcfg.get("critical_closing_speed_kph", 20.0)), 1.0),
@@ -524,6 +531,9 @@ class _SlotFilterState:
         "ema_v_lat_raw",
         "ema_v_lat_corr",
         "ema_v_lat_fd",
+        "ema_rtg",
+        "rtg_raw",
+        "rtg_time",
         "vel_initialized",
         "fd_initialized",
         "threat_level",
@@ -544,6 +554,9 @@ class _SlotFilterState:
         self.ema_v_lat_raw = 0.0
         self.ema_v_lat_corr = 0.0
         self.ema_v_lat_fd = 0.0
+        self.ema_rtg = 0.0
+        self.rtg_raw = 0.0
+        self.rtg_time = -1.0  # last update time of the RTG filter, < 0 = not initialized
         self.vel_initialized = False
         self.fd_initialized = False
         self.threat_level = THREAT_SAFE
@@ -1021,14 +1034,17 @@ class RearRadarTracker:
             if cfg.ignore_pit_lane_vehicles and player.in_pit == 0 and opp.in_pit == 1:
                 continue
 
-            # RTG scale covers every car within the scale's time span, however far back it is
-            # (3 s is 150-250 m at speed, well past the chevron detection range)
-            if 0.0 <= opp.time_gap_behind <= cfg.rtg_scale_max:
-                rtg_candidates.append(RtgMarker(opp.slot_id, opp.vehicle_class, opp.time_gap_behind))
-
             slot_id = opp.slot_id
             seen_slots.add(slot_id)
             state = self._get_or_update_slot(slot_id, opp.driver_name, now, opp.pos_xyz)
+
+            # RTG scale covers every car within the scale's time span, however far back it is
+            # (3 s is 150-250 m at speed, well past the chevron detection range)
+            if 0.0 <= opp.time_gap_behind <= cfg.rtg_scale_max + RTG_SNAP_JUMP:
+                time_gap = self._smooth_rtg(state, opp.time_gap_behind, now)
+                if time_gap <= cfg.rtg_scale_max:
+                    rtg_candidates.append(RtgMarker(slot_id, opp.vehicle_class, time_gap))
+
             dt_slot = now - state.last_time
 
             opp_ori = opp.ori_matrix if is_valid_orientation_matrix(opp.ori_matrix) else IDENTITY_MAT3
@@ -1360,6 +1376,24 @@ class RearRadarTracker:
             debug_targets=debug_targets,
             player_yaw_rate=player.local_rot[1],
         )
+
+    def _smooth_rtg(self, state: _SlotFilterState, raw_gap: float, now: float) -> float:
+        """dt-aware EMA of the stepped (~5 Hz scoring) real time gap, snapping on jumps or re-entry."""
+        tau = self.cfg.rtg_smoothing_time
+        dt = now - state.rtg_time
+        if (
+            state.rtg_time < 0.0
+            or tau <= 1e-4
+            or dt < 0.0
+            or dt > RTG_SNAP_ABSENT_TIME
+            or abs(raw_gap - state.rtg_raw) > RTG_SNAP_JUMP
+        ):
+            state.ema_rtg = raw_gap
+        else:
+            state.ema_rtg += (1.0 - exp(-min(dt, 0.25) / tau)) * (raw_gap - state.ema_rtg)
+        state.rtg_raw = raw_gap
+        state.rtg_time = now
+        return state.ema_rtg
 
     def _get_or_update_slot(
         self, slot_id: int, driver_name: str, now: float, pos: Vec3

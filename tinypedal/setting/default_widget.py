@@ -1943,6 +1943,7 @@ WIDGET_DEFAULT = {
         "show_rtg_scale": True,
         "rtg_scale_maximum": 3.0,
         "rtg_scale_step": 1.0,
+        "rtg_smoothing_time": 0.25,
         "show_scale_pips": True,
         "show_class_badge": True,
         "show_class_tag_only_for_faster_class": True,

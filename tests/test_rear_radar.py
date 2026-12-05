@@ -392,6 +392,44 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         frame5 = RearRadarTracker(RearRadarConfig(max_tracked_vehicles=5)).update(plr, opps, self.cam, now_time=10.0)
         self.assertEqual([m.slot_id for m in frame5.rtg_markers], [1, 6, 2, 3])
 
+    def test_rtg_marker_glides_between_scoring_updates(self):
+        """Stepped ~5 Hz scoring gap glides at 60 Hz, snaps on a big jump, and passes through when disabled."""
+        tick, step_interval, close_rate = 1.0 / 60.0, 0.2, 0.2  # gap closing 0.2 s per second
+        raw_step = close_rate * step_interval
+
+        def run(cfg: RearRadarConfig, gaps_at) -> list[tuple[float, float]]:
+            tracker = RearRadarTracker(cfg)
+            out = []
+            for i in range(int(3.0 / tick)):
+                now = 10.0 + i * tick
+                raw = gaps_at(i * tick)
+                plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=now)
+                base = _make_vehicle(slot_id=1, driver="D1", pos=(0.0, 0.0, 150.0), t=now)
+                opp = VehicleSample(**{**base.__dict__, "time_gap_behind": raw})
+                frame = tracker.update(plr, [opp], self.cam, now_time=now)
+                self.assertEqual(len(frame.rtg_markers), 1)
+                out.append((raw, frame.rtg_markers[0].time_gap))
+            return out
+
+        def stepped(t: float) -> float:
+            return 2.5 - close_rate * step_interval * math.floor(t / step_interval)
+
+        out = run(RearRadarConfig(rtg_smoothing_time=0.25), stepped)
+        self.assertAlmostEqual(out[0][1], out[0][0])  # first sample snaps
+        deltas = [b[1] - a[1] for a, b in zip(out, out[1:])]
+        self.assertTrue(all(d <= 1e-9 for d in deltas))  # monotone glide toward the closing gap
+        self.assertLess(max(-d for d in deltas), raw_step / 4.0)
+        self.assertLess(out[-1][1] - (2.5 - close_rate * 3.0), 0.08)  # bounded lag behind the true gap
+
+        # Raw jump > 0.5 s (lap wrap / slot reuse) snaps instead of gliding
+        out = run(RearRadarConfig(rtg_smoothing_time=0.25), lambda t: 0.6 if t < 1.0 else 2.4)
+        jump_idx = next(i for i, (raw, _) in enumerate(out) if raw == 2.4)
+        self.assertAlmostEqual(out[jump_idx][1], 2.4)
+
+        # Smoothing time 0 passes the raw value through
+        out = run(RearRadarConfig(rtg_smoothing_time=0.0), stepped)
+        self.assertTrue(all(abs(raw - shown) < 1e-12 for raw, shown in out))
+
     def test_matched_speed_straight_staggered_never_triggers_false_overtake(self):
         """Regression: car 8m behind at same speed staggered 1.2m left must NOT trigger dive arrow."""
         cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0)

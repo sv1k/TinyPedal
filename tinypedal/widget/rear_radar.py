@@ -2180,7 +2180,7 @@ class Realtime(Overlay):
             if not SCALE_MIN_V <= v_pos <= SCALE_MAX_V:
                 return
             fill, _ = self._class_style(class_name)
-            size_u = 0.017 if is_primary else 0.012
+            size_u = 0.0221 if is_primary else 0.0156
             half_u = size_u * 0.8
             half_v = size_u * self._monitor_aspect * 0.8
             center_u = (0.008 + half_u) if on_left else (0.992 - half_u)
