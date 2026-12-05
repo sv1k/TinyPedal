@@ -751,7 +751,7 @@ class Realtime(Overlay):
         self._rec_burst_interval: float = max(float(self.wcfg["record_mark_burst_interval"]), 0.05)
         self._rec_max_opp_dist: float = max(float(self.wcfg["record_maximum_opponent_distance"]), 30.0)
         self._show_rec_indicator: bool = bool(self.wcfg["show_record_indicator"])
-        self._rec_auto_motion: bool = bool(self.wcfg["record_auto_mark_on_motion"])
+        self._rec_auto_motion: bool = bool(self.wcfg["enable_record_auto_mark_on_motion"])
         self._rec_last_auto_mark: float = 0.0
 
         # Calibration mode state
