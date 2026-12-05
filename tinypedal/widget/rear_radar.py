@@ -119,6 +119,10 @@ CORNER_LABELS = ("TL", "TR", "BR", "BL")
 QUAD_PADDING_PX = 18
 HANDLE_RADIUS_PX = 10
 HANDLE_HIT_RADIUS_PX = 18
+# While recording: auto screenshot at strong dash motion (for offline fitting of the motion model)
+AUTO_MARK_SHIFT_PX = 12.0
+AUTO_MARK_ROLL_DEG = 1.5
+AUTO_MARK_INTERVAL = 2.0
 
 # Scale geometry in normalized monitor v (0 = top, 1 = bottom): v = zero_v - value * v_per_unit.
 # Measured from the in-game Bosch display of the McLaren 720S GT3 Evo, so overlay ticks
@@ -652,6 +656,8 @@ class Realtime(Overlay):
         self._color_blind_critical = QColor(self.wcfg["blind_spot_critical_color"])
         self._color_cal_grid = QColor(self.wcfg["calibration_grid_color"])
         self._color_cal_bg = QColor(self.wcfg["calibration_background_color"])
+        self._show_debug_border: bool = bool(self.wcfg["show_debug_border"])
+        self._color_debug_border = QColor(self.wcfg["debug_border_color"])
 
         self._lcd_enabled = bool(self.wcfg["enable_lcd_effect"])
         self._lcd_width = max(int(self.wcfg["lcd_resolution_width"]), 120)
@@ -739,6 +745,8 @@ class Realtime(Overlay):
         self._rec_burst_interval: float = max(float(self.wcfg["record_mark_burst_interval"]), 0.05)
         self._rec_max_opp_dist: float = max(float(self.wcfg["record_maximum_opponent_distance"]), 30.0)
         self._show_rec_indicator: bool = bool(self.wcfg["show_record_indicator"])
+        self._rec_auto_motion: bool = bool(self.wcfg["record_auto_mark_on_motion"])
+        self._rec_last_auto_mark: float = 0.0
 
         # Calibration mode state
         self._calibrating: bool = False
@@ -1058,6 +1066,7 @@ class Realtime(Overlay):
         self._apply_live_motion_transform()
         self._push_debug_frame(sim_time)
         self.update()
+        self._auto_mark_on_motion(now)
         self._process_pending_bursts(now)
 
     def _update_session_hidden(self) -> bool:
@@ -1073,6 +1082,24 @@ class Realtime(Overlay):
             self._frame = RearRadarFrame()
             self.setVisible(not hidden)
         return hidden
+
+    def _auto_mark_on_motion(self, now: float) -> None:
+        """While recording, grab a monitor screenshot when the dash moves strongly.
+
+        Elevation changes, kerbs and camber transitions are where the compensation model is
+        tested hardest; these frames let tools/fit_dash_motion.py measure the real dash
+        position against the overlay without pressing MARK by hand.
+        """
+        if not self._rec_auto_motion or not self._recorder.is_recording:
+            return
+        motion = self._motion_state
+        if abs(motion.dy_px) < AUTO_MARK_SHIFT_PX and abs(motion.droll_deg) < AUTO_MARK_ROLL_DEG:
+            return
+        if now - self._rec_last_auto_mark < AUTO_MARK_INTERVAL:
+            return
+        self._rec_last_auto_mark = now
+        self._rec_mark_id += 1
+        self._capture_mark_snapshot(self._rec_mark_id, burst_idx=0, now=now, note="auto_motion")
 
     def _refresh_lmu_mirror_settings(self, now: float, force: bool = False) -> None:
         """Read LMU Rearview Width/Height from Settings.JSON every ~2s (or use manual overrides)."""
@@ -2042,6 +2069,9 @@ class Realtime(Overlay):
 
         painter.restore()
 
+        if not self._calibrating and self._show_debug_border and len(self._local_quad) == 4:
+            self._draw_debug_border(painter)
+
         # 2. Unclipped calibration handles & quad border
         if self._calibrating:
             self._draw_calibration_handles(painter)
@@ -2508,6 +2538,22 @@ class Realtime(Overlay):
             if in_l or in_r:
                 painter.drawLine(self._map_pt(ul, vl), self._map_pt(ur, vr))
 
+        painter.restore()
+
+    def _draw_debug_border(self, painter: QPainter) -> None:
+        """Draw temporary debug border on left, bottom and right quad edges (unclipped)."""
+        # Top edge (TL->TR) is intentionally skipped: tools/fit_dash_motion.py measures
+        # the real monitor top bezel edge in screenshots, and a bright line there
+        # would be detected as the bezel.
+        tl, tr, br, bl = (QPointF(x, y) for x, y in self._local_quad)
+        painter.save()
+        # Dashed: the gaps let tools/fit_dash_motion.py see the real screen edge behind the line
+        pen = QPen(self._color_debug_border, 2.0, Qt.CustomDashLine)
+        pen.setDashPattern([4.0, 8.0])
+        painter.setPen(pen)
+        painter.drawLine(bl, tl)
+        painter.drawLine(br, bl)
+        painter.drawLine(tr, br)
         painter.restore()
 
     def _draw_calibration_handles(self, painter: QPainter) -> None:

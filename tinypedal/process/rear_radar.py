@@ -81,6 +81,9 @@ GRAVITY = 9.80665
 RTG_SNAP_JUMP = 0.5          # seconds of gap change in one update
 RTG_SNAP_ABSENT_TIME = 1.0   # seconds
 
+# Slow baseline (s) removed from vertical G before the optional heave shift
+HEAVE_BASELINE_TIME = 0.45
+
 # Fallback WEC/endurance class speed tier (lower = faster class) used only when
 # estimated lap times have not yet differentiated classes (e.g. practice out-lap).
 CLASS_SPEED_TIER: Mapping[str, int] = {
@@ -357,37 +360,49 @@ class RearRadarConfig:
 
 @dataclass(frozen=True)
 class MotionCompensationConfig:
-    """Cockpit camera motion compensation (LMU Stabilise Horizon + optional G-force head physics)."""
+    """Cockpit camera motion compensation (LMU Stabilise Horizon + optional G-force head physics).
+
+    Fitted to in-game screenshots (6 tracks, McLaren 720S GT3). The cockpit camera lags the
+    chassis pitch, so the dash shifts by the pitch lag. That shift acts along the world vertical
+    while the screen is rolled with the car, so on camber part of it shows as a sideways shift.
+    A pitch rotation also moves an off-centre monitor slightly sideways (perspective). The dash
+    does not roll. Yaw rate, lateral G and steering have no measurable effect.
+
+    The fitted model constants (pitch gain, roll gain, filter time) are code defaults and are NOT
+    read from the widget config: a value stored by an older build would mask every refit. The
+    config holds the rig value (cockpit FOV) and user trims (1.0 = as fitted).
+    """
 
     enabled: bool = True
-    cockpit_vfov: float = 50.0          # Player cockpit vertical FOV in degrees
-    horizon_pitch_gain: float = 0.25    # Stabilise Horizon pitch gain (0=Off, ~0.25=Low, ~0.55=Med, ~0.85=High)
-    horizon_roll_gain: float = 0.25     # Stabilise Horizon roll gain (0=Off, ~0.25=Low, ~0.55=Med, ~0.85=High)
-    horizon_filter_time: float = 0.45   # Low-pass slope tracker time constant (seconds)
+    cockpit_vfov: float = 32.3          # Effective cockpit vertical FOV in degrees (sets px per radian)
+    horizon_pitch_gain: float = 0.8     # Fraction of the pitch lag that shows as dash shift (fitted)
+    horizon_roll_gain: float = 0.0      # Dash roll per roll lag (0 = dash does not roll, as measured)
+    horizon_filter_time: float = 0.20   # Camera lag time constant behind the chassis (seconds, fitted)
+    pitch_trim: float = 1.0             # User trim on the vertical shift
+    side_trim: float = 1.0              # User trim on the sideways shift (camber + perspective)
     gforce_sway_x: float = 0.0          # Lateral G horizontal shift (px per G; 0 for Head Physics 0%)
     gforce_pitch_y: float = 0.0         # Longitudinal G vertical shift (px per G; +braking)
     gforce_heave_y: float = 0.0         # High-pass vertical bump shift (px per G)
     gforce_roll_deg: float = 0.0        # Lateral G head roll (deg per G)
     gforce_zoom: float = 0.0            # Longitudinal G lean-in scale (fraction per G)
     gforce_filter_time: float = 0.10    # G-force spring smoothing time constant (seconds)
-    max_shift_px: float = 35.0          # Hard translation clamp (px)
+    max_shift_px: float = 90.0          # Hard translation clamp (px)
     max_roll_deg: float = 6.0           # Hard roll clamp (degrees)
 
     @classmethod
     def from_wcfg(cls, wcfg: Mapping) -> MotionCompensationConfig:
         return cls(
             enabled=bool(wcfg.get("enable_motion_compensation", True)),
-            cockpit_vfov=max(min(float(wcfg.get("cockpit_vertical_fov", 50.0)), 140.0), 15.0),
-            horizon_pitch_gain=float(wcfg.get("motion_horizon_pitch_gain", 0.25)),
-            horizon_roll_gain=float(wcfg.get("motion_horizon_roll_gain", 0.25)),
-            horizon_filter_time=max(float(wcfg.get("motion_horizon_filter_time", 0.45)), 0.05),
+            cockpit_vfov=max(min(float(wcfg.get("motion_cockpit_fov", 32.3)), 140.0), 15.0),
+            pitch_trim=max(float(wcfg.get("motion_pitch_trim", 1.0)), 0.0),
+            side_trim=max(float(wcfg.get("motion_side_trim", 1.0)), 0.0),
             gforce_sway_x=float(wcfg.get("motion_gforce_sway_x", 0.0)),
             gforce_pitch_y=float(wcfg.get("motion_gforce_pitch_y", 0.0)),
             gforce_heave_y=float(wcfg.get("motion_gforce_heave_y", 0.0)),
             gforce_roll_deg=float(wcfg.get("motion_gforce_roll_deg", 0.0)),
             gforce_zoom=float(wcfg.get("motion_gforce_zoom", 0.0)),
             gforce_filter_time=max(float(wcfg.get("motion_gforce_filter_time", 0.10)), 0.01),
-            max_shift_px=max(float(wcfg.get("motion_maximum_shift_px", 35.0)), 0.0),
+            max_shift_px=max(float(wcfg.get("motion_shift_limit_px", 90.0)), 0.0),
             max_roll_deg=max(float(wcfg.get("motion_maximum_roll_deg", 6.0)), 0.0),
         )
 
@@ -400,6 +415,7 @@ class MotionCompensationState:
     dy_px: float = 0.0
     roll_deg: float = 0.0
     zoom_scale: float = 1.0
+    persp_xy: float = 0.0   # Sideways px per (px right of centre * px below centre): pitch perspective
     dpitch_deg: float = 0.0
     droll_deg: float = 0.0
     lat_g: float = 0.0
@@ -673,7 +689,8 @@ def apply_motion_to_quad(
     for px, py in base_quad:
         rx = (px - cx) * sc
         ry = (py - cy) * sc
-        nx = cx + (rx * cr - ry * sr) + dx
+        # A pitch rotation moves an off-axis point sideways in proportion to its x*y offset
+        nx = cx + (rx * cr - ry * sr) + dx + motion.persp_xy * (px - cx) * (py - cy)
         ny = cy + (rx * sr + ry * cr) + dy
         out.append((nx, ny))
     return out
@@ -739,7 +756,7 @@ class CockpitMotionCompensator:
         self._last_time = now_time
 
         # 1. Stabilise Horizon: track smoothed road slope, measure high-pass chassis pitch/roll delta
-        alpha_h = 1.0 - exp(-dt / max(cfg.horizon_filter_time, 0.05))
+        alpha_h = 1.0 - exp(-dt / max(cfg.horizon_filter_time, 0.02))
         self._ema_pitch += alpha_h * (pitch - self._ema_pitch)
         self._ema_roll += alpha_h * (roll - self._ema_roll)
         dpitch = pitch - self._ema_pitch
@@ -749,7 +766,9 @@ class CockpitMotionCompensator:
         # Nose-down (dpitch < 0) with stabilised horizon -> dashboard drops DOWN on screen (+dy)
         # Nose-up (dpitch > 0) -> dashboard rises UP on screen (-dy)
         focal_px = (screen_height * 0.5) / max(tan(radians(cfg.cockpit_vfov * 0.5)), 0.1)
-        horizon_dy = -dpitch * focal_px * cfg.horizon_pitch_gain
+        horizon_dy = -dpitch * focal_px * cfg.horizon_pitch_gain * cfg.pitch_trim
+        # The lag acts along the world vertical; the screen is rolled with the car (camber, banking)
+        horizon_dx = horizon_dy * sin(roll) * cfg.side_trim
         horizon_roll_deg = -degrees(droll) * cfg.horizon_roll_gain
 
         # 2. Optional G-force Head Physics spring-filtered sway / heave / lean
@@ -757,11 +776,12 @@ class CockpitMotionCompensator:
         self._ema_lat_g += alpha_g * (lat_g - self._ema_lat_g)
         self._ema_lgt_g += alpha_g * (lgt_g - self._ema_lgt_g)
         # High-pass vertical G so sustained hills/gravity don't bias vertical heave
-        self._ema_vert_baseline += alpha_h * (vert_g - self._ema_vert_baseline)
+        alpha_base = 1.0 - exp(-dt / HEAVE_BASELINE_TIME)
+        self._ema_vert_baseline += alpha_base * (vert_g - self._ema_vert_baseline)
         vert_bump_g = vert_g - self._ema_vert_baseline
         self._ema_vert_g += alpha_g * (vert_bump_g - self._ema_vert_g)
 
-        dx_px = -self._ema_lat_g * cfg.gforce_sway_x
+        dx_px = horizon_dx - self._ema_lat_g * cfg.gforce_sway_x
         dy_px = horizon_dy - self._ema_lgt_g * cfg.gforce_pitch_y - self._ema_vert_g * cfg.gforce_heave_y
         roll_deg = horizon_roll_deg + self._ema_lat_g * cfg.gforce_roll_deg
         zoom_scale = 1.0 + self._ema_lgt_g * cfg.gforce_zoom
@@ -773,12 +793,14 @@ class CockpitMotionCompensator:
         max_r = cfg.max_roll_deg
         roll_deg = max(min(roll_deg, max_r), -max_r)
         zoom_scale = max(min(zoom_scale, 1.12), 0.90)
+        persp_xy = max(min(horizon_dy, max_s), -max_s) * cfg.side_trim / (focal_px * focal_px)
 
         return MotionCompensationState(
             dx_px=dx_px,
             dy_px=dy_px,
             roll_deg=roll_deg,
             zoom_scale=zoom_scale,
+            persp_xy=persp_xy,
             dpitch_deg=degrees(dpitch),
             droll_deg=degrees(droll),
             lat_g=self._ema_lat_g,
