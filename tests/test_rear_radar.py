@@ -28,6 +28,7 @@ from tinypedal.process.rear_radar import (
     SIDE_ARROW_NONE,
     SIDE_ARROW_OVERTAKE,
     SIDE_ARROW_SIDE_BY_SIDE,
+    SIDE_ARROW_SIDE_FLASH,
     THREAT_CAUTION,
     THREAT_CRITICAL,
     THREAT_MODE_DISTANCE_TTC,
@@ -55,6 +56,7 @@ from tinypedal.process.rear_radar import (
     mat3_t_mul_vec,
     project_to_monitor,
     read_lmu_mirror_settings,
+    real_time_gap_behind,
 )
 from tinypedal.setting.default_rear_radar import (
     DEFAULT_QUAD,
@@ -270,8 +272,8 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         frame = tracker.update(plr, [opp_caut_hi], self.cam, now_time=11.0)
         self.assertEqual(frame.targets[0].threat_level, THREAT_CAUTION)
 
-        # +21.6 km/h (+6.0 m/s) >= 20 km/h -> THREAT_CRITICAL (Red)
-        opp_crit = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 32.0), local_vel=(0.0, 0.0, -56.0), t=11.5)
+        # +21.6 km/h (+6.0 m/s) >= 20 km/h within 25m red range -> THREAT_CRITICAL (Red)
+        opp_crit = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 26.0), local_vel=(0.0, 0.0, -56.0), t=11.5)
         frame = tracker.update(plr, [opp_crit], self.cam, now_time=11.5)
         self.assertEqual(frame.targets[0].threat_level, THREAT_CRITICAL)
 
@@ -280,6 +282,37 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         opp_ttc_caut = _make_vehicle(slot_id=2, driver="Opp2", pos=(0.0, 0.0, 44.0), local_vel=(0.0, 0.0, -65.0), t=10.0)
         f_ttc = tracker_ttc.update(plr, [opp_ttc_caut], self.cam, now_time=10.0)
         self.assertEqual(f_ttc.targets[0].threat_level, THREAT_CAUTION)
+
+    def test_speed_delta_threat_is_capped_by_distance(self):
+        """Regression: same-class car far behind closing fast under my braking is not a red/yellow threat."""
+        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, hysteresis_hold_time=0.0, hysteresis_margin=0.0)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
+
+        def threat(dist: float, veh_class: str = "GT3", est: float = 120.0) -> int:
+            # +40 km/h closing (11.1 m/s), well above the 20 km/h red threshold
+            opp = _make_vehicle(
+                slot_id=1, driver="Far", veh_class=veh_class, est_laptime=est,
+                pos=(0.0, 0.0, dist + 4.0), local_vel=(0.0, 0.0, -61.1), t=10.0,
+            )
+            return RearRadarTracker(cfg).update(plr, [opp], self.cam, now_time=10.0).targets[0].threat_level
+
+        # Same class: red within 25m, yellow within 40m, green beyond (50m and 80m were red before)
+        self.assertEqual(threat(20.0), THREAT_CRITICAL)
+        self.assertEqual(threat(35.0), THREAT_CAUTION)
+        self.assertEqual(threat(50.0), THREAT_SAFE)
+        self.assertEqual(threat(78.0), THREAT_SAFE)
+
+        # Faster class closes quicker: double range (red within 50m, yellow within 80m)
+        self.assertEqual(threat(45.0, "Hypercar", 100.0), THREAT_CRITICAL)
+        self.assertEqual(threat(70.0, "Hypercar", 100.0), THREAT_CAUTION)
+        self.assertEqual(threat(90.0, "Hypercar", 100.0), THREAT_SAFE)
+
+        # Red latched up close drops once the car is out of red range (no stuck red at distance)
+        tracker = RearRadarTracker(cfg)
+        near = _make_vehicle(slot_id=1, driver="Far", pos=(0.0, 0.0, 24.0), local_vel=(0.0, 0.0, -61.1), t=10.0)
+        self.assertEqual(tracker.update(plr, [near], self.cam, now_time=10.0).targets[0].threat_level, THREAT_CRITICAL)
+        away = _make_vehicle(slot_id=1, driver="Far", pos=(0.0, 0.0, 36.0), local_vel=(0.0, 0.0, -61.1), t=10.5)
+        self.assertEqual(tracker.update(plr, [away], self.cam, now_time=10.5).targets[0].threat_level, THREAT_CAUTION)
 
     def test_hysteresis_prevents_flicker_on_deescalation(self):
         cfg = RearRadarConfig(hysteresis_hold_time=0.40, velocity_smoothing_tau=0.0)
@@ -356,7 +389,10 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
 
     def test_slow_corner_entry_needs_nose_at_bumper_for_overtake_arrow(self):
         """Regression: slow corner entry (~55 km/h) must not flash for a car 8m back drifting wide."""
-        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0)
+        # Predictive arrow for same-class cars (faster-class-only mode off) to exercise the slow gate
+        cfg = RearRadarConfig(
+            velocity_smoothing_tau=0.0, overtake_confirm_time=0.0, overtake_arrow_faster_class_only=False,
+        )
         # Player braked to 55 km/h for a hairpin; car behind 8m back, 1.2m left, moving left, closing fast
         plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -15.3), t=5.0)
         opp = _make_vehicle(slot_id=1, driver="Late", pos=(1.2, 0.0, 12.0), local_vel=(1.5, 0.0, -21.0), t=5.0)
@@ -381,9 +417,105 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         self.assertAlmostEqual(overtake_distance_limit(cfg, 90.0 / 3.6), 32.0)
         self.assertAlmostEqual(overtake_distance_limit(RearRadarConfig(overtake_slow_speed_kph=0.0), 5.0), 32.0)
 
+    def test_real_time_gap_behind_wraps_lap_and_reaches_target(self):
+        self.assertAlmostEqual(real_time_gap_behind(50.0, 48.8, 120.0), 1.2, places=6)
+        # Car behind still on previous lap side of start/finish line
+        self.assertAlmostEqual(real_time_gap_behind(0.5, 119.0, 120.0), 1.5, places=6)
+        self.assertEqual(real_time_gap_behind(10.0, 9.0, 0.0), float("inf"))
+
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=10.0)
+        opp = _make_vehicle(slot_id=1, driver="Gap", pos=(0.0, 0.0, 30.0), t=10.0)
+        opp = VehicleSample(**{**opp.__dict__, "time_gap_behind": 0.62})
+        frame = RearRadarTracker(self.cfg).update(plr, [opp], self.cam, now_time=10.0)
+        self.assertAlmostEqual(frame.targets[0].time_gap, 0.62, places=6)
+
+    def test_rtg_markers_reach_past_chevron_detection_range(self):
+        """RTG diamonds show every car within the scale's time span, even 150-200m back with no chevron."""
+        cfg = RearRadarConfig(max_tracked_vehicles=3, rtg_max_vehicles=3, rtg_scale_max=3.0)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=10.0)
+
+        def car(slot: int, z: float, gap: float, in_pit: int = 0) -> VehicleSample:
+            base = _make_vehicle(slot_id=slot, driver=f"D{slot}", pos=(0.0, 0.0, z), in_pit=in_pit, t=10.0)
+            return VehicleSample(**{**base.__dict__, "time_gap_behind": gap})
+
+        opps = [
+            car(1, 30.0, 0.55),            # in chevron range
+            car(2, 150.0, 2.4),            # beyond the 80m chevron range, inside the 3s scale
+            car(3, 195.0, 2.95),           # ~200m back, still on the scale
+            car(4, 240.0, 3.6),            # past the scale
+            car(5, 60.0, 1.1, in_pit=1),   # pit lane traffic is ignored
+            car(6, 110.0, 1.8),
+        ]
+        frame = RearRadarTracker(cfg).update(plr, opps, self.cam, now_time=10.0)
+        self.assertEqual([t.slot_id for t in frame.targets], [1])
+        # Nearest gap first, capped to rtg_max_vehicles (own cap, chevrons keep theirs)
+        self.assertEqual([m.slot_id for m in frame.rtg_markers], [1, 6, 2])
+        self.assertAlmostEqual(frame.rtg_markers[2].time_gap, 2.4)
+
+        frame5 = RearRadarTracker(RearRadarConfig(max_tracked_vehicles=1)).update(plr, opps, self.cam, now_time=10.0)
+        self.assertEqual(len(frame5.targets), 1)
+        self.assertEqual([m.slot_id for m in frame5.rtg_markers], [1, 6, 2, 3])
+
+    def test_rtg_marker_glides_between_scoring_updates(self):
+        """Stepped ~5 Hz scoring gap glides at 60 Hz, snaps on a big jump, and passes through when disabled."""
+        tick, step_interval, close_rate = 1.0 / 60.0, 0.2, 0.2  # gap closing 0.2 s per second
+        raw_step = close_rate * step_interval
+
+        def run(cfg: RearRadarConfig, gaps_at) -> list[tuple[float, float]]:
+            tracker = RearRadarTracker(cfg)
+            out = []
+            for i in range(int(3.0 / tick)):
+                now = 10.0 + i * tick
+                raw = gaps_at(i * tick)
+                plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=now)
+                base = _make_vehicle(slot_id=1, driver="D1", pos=(0.0, 0.0, 150.0), t=now)
+                opp = VehicleSample(**{**base.__dict__, "time_gap_behind": raw})
+                frame = tracker.update(plr, [opp], self.cam, now_time=now)
+                self.assertEqual(len(frame.rtg_markers), 1)
+                out.append((raw, frame.rtg_markers[0].time_gap))
+            return out
+
+        def stepped(t: float) -> float:
+            return 2.5 - close_rate * step_interval * math.floor(t / step_interval)
+
+        out = run(RearRadarConfig(rtg_smoothing_time=0.25), stepped)
+        self.assertAlmostEqual(out[0][1], out[0][0])  # first sample snaps
+        deltas = [b[1] - a[1] for a, b in zip(out, out[1:])]
+        self.assertTrue(all(d <= 1e-9 for d in deltas))  # monotone glide toward the closing gap
+        self.assertLess(max(-d for d in deltas), raw_step / 4.0)
+        self.assertLess(out[-1][1] - (2.5 - close_rate * 3.0), 0.08)  # bounded lag behind the true gap
+
+        # Raw jump > 0.5 s (lap wrap / slot reuse) snaps instead of gliding
+        out = run(RearRadarConfig(rtg_smoothing_time=0.25), lambda t: 0.6 if t < 1.0 else 2.4)
+        jump_idx = next(i for i, (raw, _) in enumerate(out) if raw == 2.4)
+        self.assertAlmostEqual(out[jump_idx][1], 2.4)
+
+        # Smoothing time 0 passes the raw value through
+        out = run(RearRadarConfig(rtg_smoothing_time=0.0), stepped)
+        self.assertTrue(all(abs(raw - shown) < 1e-12 for raw, shown in out))
+
+    def test_roof_below_monitor_kept_while_marker_overhang_visible(self):
+        """Regression: cresting a hill drops the car behind below the monitor bottom; keep its chevron."""
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=10.0)
+        # 10m behind and 5m lower (dip behind the crest): roof pin lands just below the monitor (v ~ 1.12)
+        opp = _make_vehicle(slot_id=1, driver="Low", pos=(0.0, -5.0, 10.0), t=10.0)
+
+        culled = RearRadarTracker(self.cfg).update(plr, [opp], self.cam, now_time=10.0)
+        self.assertEqual(len(culled.targets), 0)
+
+        kept = RearRadarTracker(self.cfg).update(plr, [opp], self.cam, now_time=10.0, marker_overhang_v=0.3)
+        self.assertEqual(len(kept.targets), 1)
+        self.assertGreater(kept.targets[0].v, 1.08)
+
+        # Far below (marker fully off screen) is still culled
+        opp_deep = _make_vehicle(slot_id=1, driver="Low", pos=(0.0, -12.0, 10.0), t=10.0)
+        deep = RearRadarTracker(self.cfg).update(plr, [opp_deep], self.cam, now_time=10.0, marker_overhang_v=0.3)
+        self.assertEqual(len(deep.targets), 0)
+
     def test_matched_speed_straight_staggered_never_triggers_false_overtake(self):
         """Regression: car 8m behind at same speed staggered 1.2m left must NOT trigger dive arrow."""
-        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0)
+        # Predictive arrow for same-class cars (faster-class-only mode off) to exercise the predictor
+        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0, overtake_arrow_faster_class_only=False)
         tracker = RearRadarTracker(cfg)
         plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -70.0), t=10.0)
         opp = _make_vehicle(
@@ -443,6 +575,7 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
             velocity_smoothing_tau=0.0,
             overtake_confirm_time=0.0,
             lateral_velocity_source="Coriolis Corrected",
+            overtake_arrow_faster_class_only=False,
         )
         plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
 
@@ -463,7 +596,7 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         self.assertEqual(f2.primary_overtake_dir, OVERTAKE_NONE)
 
     def test_blind_spot_overlap_zero_dead_zone(self):
-        tracker = RearRadarTracker(self.cfg)
+        tracker = RearRadarTracker(RearRadarConfig(side_entry_flash_time=0.0))
         plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=10.0)
         # Car directly alongside on player's LEFT (+X=2.1m, z=0.0m -> invisible to rear cam!)
         opp_side_left = _make_vehicle(slot_id=5, driver="SideLeft", pos=(2.1, 0.0, 0.0), t=10.0)
@@ -477,9 +610,40 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         self.assertEqual(frame.side_arrows.left_mode, SIDE_ARROW_SIDE_BY_SIDE)
         self.assertEqual(frame.side_arrows.right_mode, SIDE_ARROW_SIDE_BY_SIDE)
 
+    def test_blind_spot_zone_is_measured_between_car_bodies(self):
+        """Zone limits are gaps between bodies: centre offset minus the assumed car size."""
+        cfg = RearRadarConfig(
+            side_entry_flash_time=0.0,
+            blind_spot_vehicle_length=5.0, blind_spot_vehicle_width=2.0,
+            blind_spot_ahead_gap=0.5, blind_spot_behind_gap=1.0,
+            blind_spot_side_gap=3.0, blind_spot_critical_side_gap=1.5,
+            blind_spot_max_side_overlap=0.9,
+        )
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), t=10.0)
+
+        def level(x, z):
+            opp = _make_vehicle(slot_id=5, driver="Side", pos=(x, 0.0, z), t=10.0)
+            return RearRadarTracker(cfg).update(plr, [opp], self.cam, now_time=10.0).blind_spot.left_level
+
+        # Side: centres 3.4 m apart = 1.4 m body gap (red), 3.6 m = 1.6 m gap (orange), 5.1 m = out
+        self.assertEqual(level(3.4, 0.0), BLIND_CRITICAL)
+        self.assertEqual(level(3.6, 0.0), BLIND_NEARBY)
+        self.assertEqual(level(5.1, 0.0), BLIND_NONE)
+        # Widths overlap by 1.0 m (> 0.9): the car is in line with me, not beside
+        self.assertEqual(level(1.0, 0.0), BLIND_NONE)
+        # Behind: nose 0.9 m off my tail is inside, 1.1 m is outside
+        self.assertEqual(level(3.0, 5.9), BLIND_CRITICAL)
+        self.assertEqual(level(3.0, 6.1), BLIND_NONE)
+        # Ahead: tail 0.4 m past my nose is inside, 0.6 m is outside
+        self.assertEqual(level(3.0, -5.4), BLIND_CRITICAL)
+        self.assertEqual(level(3.0, -5.6), BLIND_NONE)
+
     def test_three_wide_simultaneous_overtake_and_side_by_side_arrows(self):
         """3-wide: car overtaking on LEFT (flashing) + car side-by-side on RIGHT (steady) show both arrows."""
-        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0)
+        cfg = RearRadarConfig(
+            velocity_smoothing_tau=0.0, overtake_confirm_time=0.0,
+            overtake_arrow_faster_class_only=False, side_entry_flash_time=0.0,
+        )
         tracker = RearRadarTracker(cfg)
         plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
         opp_diver_left = _make_vehicle(
@@ -499,6 +663,73 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         self.assertEqual(f_draft.side_arrows.left_mode, SIDE_ARROW_NONE)
         self.assertEqual(f_draft.side_arrows.right_mode, SIDE_ARROW_NONE)
 
+    def test_side_entry_flash_then_steady_arrow(self):
+        """Side monitor: a car joining my side flashes 1.5s, then steady red (close) or orange (further out)."""
+        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, overtake_confirm_time=0.0)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
+
+        def side(x_left: float, z_rear: float, slot: int = 1) -> VehicleSample:
+            return _make_vehicle(slot_id=slot, driver=f"GT3-{slot}", pos=(x_left, 0.0, z_rear), local_vel=(0.0, 0.0, -50.0), t=10.0)
+
+        # Same-class GT3 diving left 12m back: no predictive flash, it is not at my side yet
+        gt3_dive = _make_vehicle(slot_id=1, driver="GT3-1", pos=(1.3, 0.0, 16.0), local_vel=(1.2, 0.0, -64.0), t=10.0)
+        tracker = RearRadarTracker(cfg)
+        f = tracker.update(plr, [gt3_dive], self.cam, now_time=10.0)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_NONE)
+        self.assertEqual(f.targets[0].overtake_reason, "class:side_alert_only")
+
+        # Its nose reaches my rear bumper on the left: flash, and keep flashing at any depth alongside
+        f = tracker.update(plr, [side(2.0, 4.6)], self.cam, now_time=11.0)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_SIDE_FLASH)
+        self.assertEqual(f.side_arrows.left_blind_level, BLIND_CRITICAL)
+        f = tracker.update(plr, [side(2.0, 0.5)], self.cam, now_time=12.0)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_SIDE_FLASH)
+        f = tracker.update(plr, [side(2.0, -3.0)], self.cam, now_time=12.4)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_SIDE_FLASH)
+
+        # After 1.5s the arrow stays steady: red while very close, orange once it is further out
+        f = tracker.update(plr, [side(2.0, -3.0)], self.cam, now_time=12.6)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_SIDE_BY_SIDE)
+        self.assertEqual(f.side_arrows.left_blind_level, BLIND_CRITICAL)
+        f = tracker.update(plr, [side(4.0, -3.0)], self.cam, now_time=13.0)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_SIDE_BY_SIDE)
+        self.assertEqual(f.side_arrows.left_blind_level, BLIND_NEARBY)
+
+        # A short dropout at the zone edge does not flash again; a second car joining does
+        f = tracker.update(plr, [side(4.8, -3.0)], self.cam, now_time=13.3)
+        f = tracker.update(plr, [side(4.0, -3.0)], self.cam, now_time=13.8)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_SIDE_BY_SIDE)
+        f = tracker.update(plr, [side(4.0, -3.0), side(2.2, 4.5, slot=2)], self.cam, now_time=14.0)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_SIDE_FLASH)
+
+        # I catch a car: it appears at my side from the front on the right -> flash too
+        tracker2 = RearRadarTracker(cfg)
+        f = tracker2.update(plr, [side(-2.2, -9.0)], self.cam, now_time=20.0)
+        self.assertEqual(f.side_arrows.right_mode, SIDE_ARROW_NONE)
+        f = tracker2.update(plr, [side(-2.2, -4.5)], self.cam, now_time=20.5)
+        self.assertEqual(f.side_arrows.right_mode, SIDE_ARROW_SIDE_FLASH)
+        # It leaves for good and comes back later: flash again
+        tracker2.update(plr, [side(-2.2, -9.0)], self.cam, now_time=23.0)
+        f = tracker2.update(plr, [side(-2.2, -4.5)], self.cam, now_time=25.0)
+        self.assertEqual(f.side_arrows.right_mode, SIDE_ARROW_SIDE_FLASH)
+
+        # Flash time is adjustable; 0 gives the steady arrow right away
+        f = RearRadarTracker(RearRadarConfig(side_entry_flash_time=0.0)).update(plr, [side(2.0, 3.0)], self.cam, now_time=10.0)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_SIDE_BY_SIDE)
+        short = RearRadarTracker(RearRadarConfig(side_entry_flash_time=0.5))
+        short.update(plr, [side(2.0, 3.0)], self.cam, now_time=10.0)
+        f = short.update(plr, [side(2.0, 3.0)], self.cam, now_time=10.6)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_SIDE_BY_SIDE)
+
+        # Faster-class Hypercar on the same dive keeps the predictive flashing overtake arrow
+        hyper_dive = _make_vehicle(
+            slot_id=2, driver="Hyper", veh_class="Hypercar", pos=(1.3, 0.0, 16.0),
+            local_vel=(1.2, 0.0, -64.0), est_laptime=100.0, t=10.0,
+        )
+        f = RearRadarTracker(cfg).update(plr, [hyper_dive], self.cam, now_time=10.0)
+        self.assertEqual(f.side_arrows.left_mode, SIDE_ARROW_OVERTAKE)
+        self.assertEqual(f.primary_overtake_dir, OVERTAKE_LEFT)
+
     def test_switcheroo_immediately_cancels_old_side_and_flips_to_new_side(self):
         """Opponent sets up RIGHT then sweeps hard LEFT: RIGHT arrow clears immediately and flips to LEFT."""
         cfg = RearRadarConfig(
@@ -506,6 +737,7 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
             overtake_confirm_time=0.12,
             overtake_hold_time=0.45,
             lateral_velocity_source="Coriolis Corrected",
+            overtake_arrow_faster_class_only=False,
         )
         tracker = RearRadarTracker(cfg)
         plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
@@ -571,13 +803,33 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         ]
         frame = tracker.update(plr, opps, self.cam, now_time=10.0)
         self.assertEqual(len(frame.targets), 3)
-        # Painter's order: highest urgency (#0) MUST be LAST so it renders on top
+        # Painter's order: nearest car (#0) MUST be LAST so it renders on top
         self.assertEqual(frame.targets[-1].slot_id, 13)
         self.assertEqual(frame.targets[-1].rank, 0)
         # Mid2 is nearly aligned behind Urgent (u ~ 0.5) -> de-conflicted display_v nudged up
         mid = next(t for t in frame.targets if t.slot_id == 12)
         urgent = frame.targets[-1]
         self.assertLess(mid.display_v, urgent.display_v)
+
+    def test_tracking_follows_order_behind_not_threat_urgency(self):
+        """Regression: the car right behind must be marked even when cars further back close faster."""
+        cfg = RearRadarConfig(max_tracked_vehicles=3, velocity_smoothing_tau=0.0)
+        plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
+        opps = [
+            # Two cars right behind at matched speed (green)
+            _make_vehicle(slot_id=21, driver="Next", pos=(0.5, 0.0, 14.5), local_vel=(0.0, 0.0, -50.0), t=10.0),
+            _make_vehicle(slot_id=22, driver="Second", pos=(-1.0, 0.0, 16.0), local_vel=(0.0, 0.0, -50.0), t=10.0),
+            # Three cars further back, all closing fast (they brake later than me)
+            _make_vehicle(slot_id=23, driver="Third", pos=(1.5, 0.0, 28.0), local_vel=(0.0, 0.0, -58.0), t=10.0),
+            _make_vehicle(slot_id=24, driver="Fourth", pos=(-2.0, 0.0, 42.0), local_vel=(0.0, 0.0, -60.0), t=10.0),
+            _make_vehicle(slot_id=25, driver="Fifth", pos=(2.5, 0.0, 57.0), local_vel=(0.0, 0.0, -62.0), t=10.0),
+        ]
+        frame = RearRadarTracker(cfg).update(plr, opps, self.cam, now_time=10.0)
+        # Painter's order is furthest first: third, second, next
+        self.assertEqual([t.slot_id for t in frame.targets], [23, 22, 21])
+        self.assertEqual([t.rank for t in frame.targets], [2, 1, 0])
+        # Diagnostics list keeps the same nearest-first order
+        self.assertEqual([t.slot_id for t in frame.debug_targets], [21, 22, 23, 24, 25])
 
     def test_faster_class_detection_laptime_and_fallback(self):
         self.assertTrue(is_faster_vehicle_class("Hypercar", 102.0, "GT3", 120.0))
@@ -666,6 +918,75 @@ class TestCockpitMotionCompensator(unittest.TestCase):
             t += 0.02
             st_hill = comp.update(m_hill, (0.0, 0.0, 0.0), 1080.0, now_time=t)
         self.assertLess(abs(st_hill.dy_px), 0.5)
+
+    def test_default_motion_model_matches_screenshot_fit(self):
+        """Fitted model: pitch lag shifts the dash down/up, camber turns part of it sideways, no dash roll."""
+        cfg = MotionCompensationConfig.from_wcfg(WIDGET_DEFAULT["rear_radar"])
+        self.assertAlmostEqual(cfg.cockpit_vfov, 32.3)
+        self.assertAlmostEqual(cfg.horizon_pitch_gain, 0.8)
+        self.assertAlmostEqual(cfg.horizon_roll_gain, 0.0)
+        self.assertAlmostEqual(cfg.horizon_filter_time, 0.20)
+        self.assertAlmostEqual(cfg.max_shift_px, 90.0)
+
+        # Values stored by older builds must not mask the fitted constants
+        stale = MotionCompensationConfig.from_wcfg(
+            {"cockpit_vertical_fov": 50.0, "motion_pitch_gain": 1.6, "motion_roll_gain": 0.25, "motion_filter_time": 0.15}
+        )
+        self.assertEqual(stale, MotionCompensationConfig())
+
+        def crest(config: MotionCompensationConfig, roll_deg: float) -> MotionCompensationState:
+            # Nose pitches down at 6 deg/s on a 1440p screen while the car sits on constant camber
+            comp = CockpitMotionCompensator(config)
+            roll = math.radians(roll_deg)
+            comp.update(make_orientation_matrix_ypr(0.0, 0.0, roll), (0.0, 0.0, 0.0), 1440.0, now_time=0.0)
+            state = MotionCompensationState()
+            for i in range(1, 91):
+                t = i / 60.0
+                ori = make_orientation_matrix_ypr(0.0, math.radians(-6.0 * t), roll)
+                state = comp.update(ori, (0.0, 0.0, 0.0), 1440.0, now_time=t)
+            return state
+
+        focal = 720.0 / math.tan(math.radians(32.3 / 2.0))
+        flat = crest(cfg, 0.0)
+        # Steady lag = rate * filter time = 1.2 deg -> ~41.7 px down at 0.8 * 2486 px/rad
+        self.assertTrue(39.0 < flat.dy_px < 43.0, flat.dy_px)
+        self.assertAlmostEqual(flat.dx_px, 0.0, places=6)
+        self.assertEqual(flat.roll_deg, 0.0)
+
+        # Cambered slow corner with a dip (La Source, Corkscrew): the same lag also moves the dash sideways
+        camber = crest(cfg, 5.0)
+        self.assertAlmostEqual(camber.dx_px, camber.dy_px * math.sin(math.radians(5.0)), places=6)
+        self.assertGreater(camber.dx_px, 3.0)
+        self.assertLess(crest(cfg, -5.0).dx_px, -3.0)
+        self.assertEqual(camber.roll_deg, 0.0)
+
+        # Perspective: an off-centre monitor (929 px right, 535 px below centre) moves ~8% of dy sideways
+        self.assertAlmostEqual(flat.persp_xy, flat.dy_px / (focal * focal), places=9)
+        quad = [(2059.0, 1155.0), (2359.0, 1155.0), (2359.0, 1355.0), (2059.0, 1355.0)]
+        moved = apply_motion_to_quad(quad, flat, screen_center=(1280.0, 720.0))
+        mid_dx = sum(m[0] - q[0] for m, q in zip(moved, quad)) / 4.0
+        self.assertTrue(0.070 < mid_dx / flat.dy_px < 0.090, mid_dx / flat.dy_px)
+        for (mx, my), (qx, qy) in zip(moved, quad):
+            self.assertAlmostEqual(my - qy, flat.dy_px, places=6)
+        # A monitor centred under the screen centre gets no perspective side shift
+        centred = [(1130.0, 1155.0), (1430.0, 1155.0), (1430.0, 1355.0), (1130.0, 1355.0)]
+        moved_c = apply_motion_to_quad(centred, flat, screen_center=(1280.0, 720.0))
+        self.assertAlmostEqual(sum(m[0] - q[0] for m, q in zip(moved_c, centred)) / 4.0, 0.0, places=6)
+
+        # User trims scale the fitted model; side trim 0 restores vertical-only compensation
+        half = crest(MotionCompensationConfig(pitch_trim=0.5), 5.0)
+        self.assertAlmostEqual(half.dy_px, camber.dy_px * 0.5, places=6)
+        no_side = crest(MotionCompensationConfig(side_trim=0.0), 5.0)
+        self.assertAlmostEqual(no_side.dy_px, camber.dy_px, places=6)
+        self.assertEqual(no_side.dx_px, 0.0)
+        self.assertEqual(no_side.persp_xy, 0.0)
+
+        # A spin/crash is still bounded by the shift limit
+        comp = CockpitMotionCompensator(cfg)
+        comp.update(IDENTITY_MAT3, (0.0, 0.0, 0.0), 1440.0, now_time=0.0)
+        st_crash = comp.update(make_orientation_matrix_ypr(0.0, math.radians(-30.0), 0.0), (0.0, 0.0, 0.0), 1440.0, now_time=0.02)
+        self.assertAlmostEqual(st_crash.dy_px, 90.0)
+        self.assertLessEqual(abs(st_crash.persp_xy), 90.0 / (focal * focal) + 1e-12)
 
     def test_apply_motion_rotates_off_center_monitor_around_screen_center(self):
         # Right-side cockpit monitor offset to the right of screen center (960, 540)

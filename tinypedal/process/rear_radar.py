@@ -55,6 +55,10 @@ BLIND_CRITICAL = 2
 SIDE_ARROW_NONE = 0
 SIDE_ARROW_SIDE_BY_SIDE = 1  # Steady arrow: car closely alongside (blind spot / overlap)
 SIDE_ARROW_OVERTAKE = 2      # Flashing arrow: car behind actively committing to overtake
+SIDE_ARROW_SIDE_FLASH = 3    # Flashing arrow: car just joined my side (entry alert, then steady)
+
+# A car must be out of the side zone this long (s) before its return flashes again
+SIDE_ENTRY_REARM = 1.0
 
 # Color modes
 COLOR_MODE_THREAT_CLASS_BADGE = "Threat + Class Badge"
@@ -75,6 +79,14 @@ LAT_VEL_FINITE_DIFF = "Camera Finite-Diff"
 LAT_VEL_RAW = "Raw 3D Velocity"
 
 GRAVITY = 9.80665
+
+# RTG smoothing: snap instead of gliding on a raw jump (lap wrap, teleport, slot reuse)
+# or when the car comes back after being absent from the RTG range
+RTG_SNAP_JUMP = 0.5          # seconds of gap change in one update
+RTG_SNAP_ABSENT_TIME = 1.0   # seconds
+
+# Slow baseline (s) removed from vertical G before the optional heave shift
+HEAVE_BASELINE_TIME = 0.45
 
 # Fallback WEC/endurance class speed tier (lower = faster class) used only when
 # estimated lap times have not yet differentiated classes (e.g. practice out-lap).
@@ -240,12 +252,18 @@ class RearRadarConfig:
     max_detection_distance_faster_class: float = 100.0
     min_detection_distance: float = 0.25
     distance_scale_max: float = 80.0
-    ttc_scale_max: float = 3.0
+    rtg_scale_max: float = 3.0
+    rtg_smoothing_time: float = 0.25          # seconds (EMA time constant), 0 = off
 
     # Threat thresholds
     threat_mode: str = THREAT_MODE_SPEED_DELTA
     caution_closing_speed_kph: float = 10.0    # Yellow at >= 10 km/h delta (Green < 10 km/h)
     critical_closing_speed_kph: float = 20.0   # Red at >= 20 km/h delta (Yellow 10..19.9 km/h)
+    # Speed Delta range caps: closing speed alone flags far cars that are only catching up
+    # through a braking zone (they brake later, then slow down too) and never arrive.
+    critical_max_distance: float = 25.0        # Red only within this bumper distance (m)
+    caution_max_distance: float = 40.0         # Yellow only within this bumper distance (m)
+    faster_class_threat_distance_multiplier: float = 2.0  # Faster classes close quicker: wider caps
     caution_distance: float = 22.0
     caution_proximity_distance: float = 12.0   # yellow even at matched speed when very close
     critical_distance: float = 10.0
@@ -271,16 +289,27 @@ class RearRadarConfig:
     lateral_velocity_source: str = LAT_VEL_FINITE_DIFF
     omega_compensation_sign: float = 1.0      # +1 standard right-hand, -1 inverted, 0 disabled
 
-    # Blind-spot / side-by-side overlap zone (meters, CG-to-CG)
-    blind_spot_ahead_distance: float = 4.8
-    blind_spot_behind_distance: float = 5.0
-    blind_spot_side_range: float = 4.5
-    blind_spot_critical_side: float = 2.8
-    blind_spot_min_side: float = 1.1
+    # Blind-spot / side-by-side zone, in meters of clear gap between the two car bodies.
+    # The game gives no car dimensions, so both cars are assumed to be
+    # blind_spot_vehicle_length x blind_spot_vehicle_width (LMU cars: 4.5-5.1 m x 1.9-2.05 m).
+    blind_spot_vehicle_length: float = 4.8
+    blind_spot_vehicle_width: float = 2.0
+    blind_spot_ahead_gap: float = 0.0        # their tail up to this far ahead of my nose
+    blind_spot_behind_gap: float = 0.2       # their nose up to this far behind my tail
+    blind_spot_side_gap: float = 2.5         # widest side gap that still shows the arrow
+    blind_spot_critical_side_gap: float = 0.8  # side gap at or below this is critical (red)
+    blind_spot_max_side_overlap: float = 0.9   # more width overlap than this = in line, not beside
     blind_spot_hold_time: float = 0.20
+    # Side monitor: a car joining my side (anywhere from my front to rear bumper, from behind or
+    # when I catch it) flashes the arrow for side_entry_flash_time, then the arrow stays steady.
+    side_entry_flash_time: float = 1.5       # seconds (0 = steady arrow right away)
+    # Predictive overtake arrow (car still behind, committing to a side) for faster classes only;
+    # same/slower class cars alert only once they are at my side.
+    overtake_arrow_faster_class_only: bool = True
 
     # Filtering, smoothing, hysteresis, multi-car caps
     max_tracked_vehicles: int = 3
+    rtg_max_vehicles: int = 5                 # RTG diamonds shown (own cap, independent of chevrons)
     ignore_pit_lane_vehicles: bool = True
     hairpin_track_distance_multiplier: float = 1.8
     faster_class_pace_ratio: float = 0.04
@@ -304,10 +333,16 @@ class RearRadarConfig:
             ),
             min_detection_distance=max(float(wcfg.get("minimum_detection_distance", 0.25)), 0.05),
             distance_scale_max=max(float(wcfg.get("distance_scale_maximum", 80.0)), 10.0),
-            ttc_scale_max=max(float(wcfg.get("ttc_scale_maximum", 3.0)), 0.5),
+            rtg_scale_max=max(float(wcfg.get("rtg_scale_maximum", 3.0)), 0.5),
+            rtg_smoothing_time=max(float(wcfg.get("rtg_smoothing_time", 0.25)), 0.0),
             threat_mode=str(wcfg.get("rear_radar_threat_mode", THREAT_MODE_SPEED_DELTA)),
             caution_closing_speed_kph=max(float(wcfg.get("caution_closing_speed_kph", 10.0)), 0.5),
             critical_closing_speed_kph=max(float(wcfg.get("critical_closing_speed_kph", 20.0)), 1.0),
+            critical_max_distance=max(float(wcfg.get("critical_maximum_distance", 25.0)), 1.0),
+            caution_max_distance=max(float(wcfg.get("caution_maximum_distance", 40.0)), 1.0),
+            faster_class_threat_distance_multiplier=max(
+                float(wcfg.get("faster_class_threat_distance_multiplier", 2.0)), 1.0
+            ),
             caution_distance=max(float(wcfg.get("caution_distance_threshold", 22.0)), 1.0),
             caution_proximity_distance=max(float(wcfg.get("caution_proximity_distance", 12.0)), 0.5),
             critical_distance=max(float(wcfg.get("critical_distance_threshold", 10.0)), 0.5),
@@ -330,12 +365,17 @@ class RearRadarConfig:
             overtake_min_offset=max(float(wcfg.get("overtake_minimum_lateral_offset", 0.45)), 0.05),
             lateral_velocity_source=str(wcfg.get("rear_radar_lateral_velocity_source", LAT_VEL_FINITE_DIFF)),
             omega_compensation_sign=float(wcfg.get("coriolis_compensation_sign", 1.0)),
-            blind_spot_ahead_distance=max(float(wcfg.get("blind_spot_ahead_distance", 4.8)), 0.5),
-            blind_spot_behind_distance=max(float(wcfg.get("blind_spot_behind_distance", 5.0)), 0.5),
-            blind_spot_side_range=max(float(wcfg.get("blind_spot_side_range", 4.5)), 1.0),
-            blind_spot_critical_side=max(float(wcfg.get("blind_spot_critical_side_range", 2.8)), 0.5),
-            blind_spot_min_side=max(float(wcfg.get("blind_spot_minimum_side_range", 1.1)), 0.2),
+            blind_spot_vehicle_length=max(float(wcfg.get("blind_spot_vehicle_length", 4.8)), 1.0),
+            blind_spot_vehicle_width=max(float(wcfg.get("blind_spot_vehicle_width", 2.0)), 0.5),
+            blind_spot_ahead_gap=max(float(wcfg.get("blind_spot_ahead_gap", 0.0)), -2.0),
+            blind_spot_behind_gap=max(float(wcfg.get("blind_spot_behind_gap", 0.2)), -2.0),
+            blind_spot_side_gap=max(float(wcfg.get("blind_spot_side_gap", 2.5)), 0.0),
+            blind_spot_critical_side_gap=max(float(wcfg.get("blind_spot_critical_side_gap", 0.8)), 0.0),
+            blind_spot_max_side_overlap=max(float(wcfg.get("blind_spot_maximum_side_overlap", 0.9)), 0.0),
+            side_entry_flash_time=max(float(wcfg.get("side_entry_flash_duration", 1.5)), 0.0),
+            overtake_arrow_faster_class_only=bool(wcfg.get("enable_overtake_arrow_faster_class_only", True)),
             max_tracked_vehicles=max(int(wcfg.get("maximum_tracked_vehicles", 3)), 1),
+            rtg_max_vehicles=max(int(wcfg.get("rtg_maximum_vehicles", 5)), 1),
             ignore_pit_lane_vehicles=bool(wcfg.get("enable_ignore_pit_lane_vehicles", True)),
             hairpin_track_distance_multiplier=max(float(wcfg.get("hairpin_filter_distance_multiplier", 1.8)), 1.0),
             faster_class_pace_ratio=max(float(wcfg.get("faster_class_pace_difference_ratio", 0.04)), 0.01),
@@ -350,37 +390,49 @@ class RearRadarConfig:
 
 @dataclass(frozen=True)
 class MotionCompensationConfig:
-    """Cockpit camera motion compensation (LMU Stabilise Horizon + optional G-force head physics)."""
+    """Cockpit camera motion compensation (LMU Stabilise Horizon + optional G-force head physics).
+
+    Fitted to in-game screenshots (6 tracks, McLaren 720S GT3). The cockpit camera lags the
+    chassis pitch, so the dash shifts by the pitch lag. That shift acts along the world vertical
+    while the screen is rolled with the car, so on camber part of it shows as a sideways shift.
+    A pitch rotation also moves an off-centre monitor slightly sideways (perspective). The dash
+    does not roll. Yaw rate, lateral G and steering have no measurable effect.
+
+    The fitted model constants (pitch gain, roll gain, filter time) are code defaults and are NOT
+    read from the widget config: a value stored by an older build would mask every refit. The
+    config holds the rig value (cockpit FOV) and user trims (1.0 = as fitted).
+    """
 
     enabled: bool = True
-    cockpit_vfov: float = 50.0          # Player cockpit vertical FOV in degrees
-    horizon_pitch_gain: float = 0.25    # Stabilise Horizon pitch gain (0=Off, ~0.25=Low, ~0.55=Med, ~0.85=High)
-    horizon_roll_gain: float = 0.25     # Stabilise Horizon roll gain (0=Off, ~0.25=Low, ~0.55=Med, ~0.85=High)
-    horizon_filter_time: float = 0.45   # Low-pass slope tracker time constant (seconds)
+    cockpit_vfov: float = 32.3          # Effective cockpit vertical FOV in degrees (sets px per radian)
+    horizon_pitch_gain: float = 0.8     # Fraction of the pitch lag that shows as dash shift (fitted)
+    horizon_roll_gain: float = 0.0      # Dash roll per roll lag (0 = dash does not roll, as measured)
+    horizon_filter_time: float = 0.20   # Camera lag time constant behind the chassis (seconds, fitted)
+    pitch_trim: float = 1.0             # User trim on the vertical shift
+    side_trim: float = 1.0              # User trim on the sideways shift (camber + perspective)
     gforce_sway_x: float = 0.0          # Lateral G horizontal shift (px per G; 0 for Head Physics 0%)
     gforce_pitch_y: float = 0.0         # Longitudinal G vertical shift (px per G; +braking)
     gforce_heave_y: float = 0.0         # High-pass vertical bump shift (px per G)
     gforce_roll_deg: float = 0.0        # Lateral G head roll (deg per G)
     gforce_zoom: float = 0.0            # Longitudinal G lean-in scale (fraction per G)
     gforce_filter_time: float = 0.10    # G-force spring smoothing time constant (seconds)
-    max_shift_px: float = 35.0          # Hard translation clamp (px)
+    max_shift_px: float = 90.0          # Hard translation clamp (px)
     max_roll_deg: float = 6.0           # Hard roll clamp (degrees)
 
     @classmethod
     def from_wcfg(cls, wcfg: Mapping) -> MotionCompensationConfig:
         return cls(
             enabled=bool(wcfg.get("enable_motion_compensation", True)),
-            cockpit_vfov=max(min(float(wcfg.get("cockpit_vertical_fov", 50.0)), 140.0), 15.0),
-            horizon_pitch_gain=float(wcfg.get("motion_horizon_pitch_gain", 0.25)),
-            horizon_roll_gain=float(wcfg.get("motion_horizon_roll_gain", 0.25)),
-            horizon_filter_time=max(float(wcfg.get("motion_horizon_filter_time", 0.45)), 0.05),
+            cockpit_vfov=max(min(float(wcfg.get("motion_cockpit_fov", 32.3)), 140.0), 15.0),
+            pitch_trim=max(float(wcfg.get("motion_pitch_trim", 1.0)), 0.0),
+            side_trim=max(float(wcfg.get("motion_side_trim", 1.0)), 0.0),
             gforce_sway_x=float(wcfg.get("motion_gforce_sway_x", 0.0)),
             gforce_pitch_y=float(wcfg.get("motion_gforce_pitch_y", 0.0)),
             gforce_heave_y=float(wcfg.get("motion_gforce_heave_y", 0.0)),
             gforce_roll_deg=float(wcfg.get("motion_gforce_roll_deg", 0.0)),
             gforce_zoom=float(wcfg.get("motion_gforce_zoom", 0.0)),
             gforce_filter_time=max(float(wcfg.get("motion_gforce_filter_time", 0.10)), 0.01),
-            max_shift_px=max(float(wcfg.get("motion_maximum_shift_px", 35.0)), 0.0),
+            max_shift_px=max(float(wcfg.get("motion_shift_limit_px", 90.0)), 0.0),
             max_roll_deg=max(float(wcfg.get("motion_maximum_roll_deg", 6.0)), 0.0),
         )
 
@@ -393,6 +445,7 @@ class MotionCompensationState:
     dy_px: float = 0.0
     roll_deg: float = 0.0
     zoom_scale: float = 1.0
+    persp_xy: float = 0.0   # Sideways px per (px right of centre * px below centre): pitch perspective
     dpitch_deg: float = 0.0
     droll_deg: float = 0.0
     lat_g: float = 0.0
@@ -420,6 +473,17 @@ class VehicleSample:
     has_local_vel: bool = True
     local_rot: Vec3 = (0.0, 0.0, 0.0)     # (pitch_x, yaw_y, roll_z) rad/s
     local_accel: Vec3 = (0.0, 0.0, 0.0)   # (lat_x, vert_y, lgt_z) m/s^2
+    time_gap_behind: float = float("inf")  # Real time gap behind player (s), from LMU time into lap
+
+
+def real_time_gap_behind(plr_time_into: float, opp_time_into: float, plr_laptime: float) -> float:
+    """Real time gap (s) of a car behind the player, same as Vehicles module relativeGapBehind.
+
+    Wraps across the start/finish line using the player's estimated lap time.
+    """
+    if plr_laptime <= 0.0 or not isfinite(plr_time_into) or not isfinite(opp_time_into):
+        return float("inf")
+    return (plr_time_into - opp_time_into) % plr_laptime
 
 
 @dataclass
@@ -440,10 +504,11 @@ class TrackedTarget:
     display_v: float         # De-conflicted vertical pos for chevron body
     threat_level: int        # THREAT_SAFE / THREAT_CAUTION / THREAT_CRITICAL
     overtake_dir: int        # OVERTAKE_NONE / OVERTAKE_LEFT / OVERTAKE_RIGHT
-    urgency: float           # Composite score for ranking & z-order
-    rank: int = 0            # 0 = highest-priority threat
+    urgency: float           # Composite threat score (diagnostics; not used for ranking)
+    rank: int = 0            # 0 = nearest car behind
     proximity_scale: float = 1.0  # Smooth icon scale factor [0.65 .. 1.35]
     is_yellow: bool = False
+    time_gap: float = float("inf")  # Real time gap behind player (s) for the RTG scale
     # Diagnostic breakdown (displayed in real-time Debug Window)
     raw_lateral_speed: float = 0.0
     corr_lateral_speed: float = 0.0
@@ -478,10 +543,20 @@ class SideArrowState:
 
 
 @dataclass(frozen=True)
+class RtgMarker:
+    """One car on the RTG (real time gap) scale. Independent of chevron detection range & camera FOV."""
+
+    slot_id: int
+    vehicle_class: str
+    time_gap: float  # seconds behind the player
+
+
+@dataclass(frozen=True)
 class RearRadarFrame:
     """Complete frame output consumed by the Qt painter & debug HUD."""
 
     targets: Tuple[TrackedTarget, ...] = ()
+    rtg_markers: Tuple[RtgMarker, ...] = ()  # nearest gap first, capped to rtg_max_vehicles
     blind_spot: BlindSpotState = BlindSpotState()
     side_arrows: SideArrowState = SideArrowState()
     primary_overtake_dir: int = OVERTAKE_NONE
@@ -504,6 +579,9 @@ class _SlotFilterState:
         "ema_v_lat_raw",
         "ema_v_lat_corr",
         "ema_v_lat_fd",
+        "ema_rtg",
+        "rtg_raw",
+        "rtg_time",
         "vel_initialized",
         "fd_initialized",
         "threat_level",
@@ -512,6 +590,8 @@ class _SlotFilterState:
         "overtake_hold_until",
         "overtake_pending_dir",
         "overtake_pending_since",
+        "side_last_seen",
+        "side_last_dir",
     )
 
     def __init__(self, driver_name: str, now: float, pos: Vec3) -> None:
@@ -524,6 +604,9 @@ class _SlotFilterState:
         self.ema_v_lat_raw = 0.0
         self.ema_v_lat_corr = 0.0
         self.ema_v_lat_fd = 0.0
+        self.ema_rtg = 0.0
+        self.rtg_raw = 0.0
+        self.rtg_time = -1.0  # last update time of the RTG filter, < 0 = not initialized
         self.vel_initialized = False
         self.fd_initialized = False
         self.threat_level = THREAT_SAFE
@@ -532,6 +615,8 @@ class _SlotFilterState:
         self.overtake_hold_until = 0.0
         self.overtake_pending_dir = OVERTAKE_NONE
         self.overtake_pending_since = 0.0
+        self.side_last_seen = -1e9   # last time this car was in my side zone
+        self.side_last_dir = OVERTAKE_NONE
 
 
 # ---------------------------------------------------------------------------
@@ -638,7 +723,8 @@ def apply_motion_to_quad(
     for px, py in base_quad:
         rx = (px - cx) * sc
         ry = (py - cy) * sc
-        nx = cx + (rx * cr - ry * sr) + dx
+        # A pitch rotation moves an off-axis point sideways in proportion to its x*y offset
+        nx = cx + (rx * cr - ry * sr) + dx + motion.persp_xy * (px - cx) * (py - cy)
         ny = cy + (rx * sr + ry * cr) + dy
         out.append((nx, ny))
     return out
@@ -704,7 +790,7 @@ class CockpitMotionCompensator:
         self._last_time = now_time
 
         # 1. Stabilise Horizon: track smoothed road slope, measure high-pass chassis pitch/roll delta
-        alpha_h = 1.0 - exp(-dt / max(cfg.horizon_filter_time, 0.05))
+        alpha_h = 1.0 - exp(-dt / max(cfg.horizon_filter_time, 0.02))
         self._ema_pitch += alpha_h * (pitch - self._ema_pitch)
         self._ema_roll += alpha_h * (roll - self._ema_roll)
         dpitch = pitch - self._ema_pitch
@@ -714,7 +800,9 @@ class CockpitMotionCompensator:
         # Nose-down (dpitch < 0) with stabilised horizon -> dashboard drops DOWN on screen (+dy)
         # Nose-up (dpitch > 0) -> dashboard rises UP on screen (-dy)
         focal_px = (screen_height * 0.5) / max(tan(radians(cfg.cockpit_vfov * 0.5)), 0.1)
-        horizon_dy = -dpitch * focal_px * cfg.horizon_pitch_gain
+        horizon_dy = -dpitch * focal_px * cfg.horizon_pitch_gain * cfg.pitch_trim
+        # The lag acts along the world vertical; the screen is rolled with the car (camber, banking)
+        horizon_dx = horizon_dy * sin(roll) * cfg.side_trim
         horizon_roll_deg = -degrees(droll) * cfg.horizon_roll_gain
 
         # 2. Optional G-force Head Physics spring-filtered sway / heave / lean
@@ -722,11 +810,12 @@ class CockpitMotionCompensator:
         self._ema_lat_g += alpha_g * (lat_g - self._ema_lat_g)
         self._ema_lgt_g += alpha_g * (lgt_g - self._ema_lgt_g)
         # High-pass vertical G so sustained hills/gravity don't bias vertical heave
-        self._ema_vert_baseline += alpha_h * (vert_g - self._ema_vert_baseline)
+        alpha_base = 1.0 - exp(-dt / HEAVE_BASELINE_TIME)
+        self._ema_vert_baseline += alpha_base * (vert_g - self._ema_vert_baseline)
         vert_bump_g = vert_g - self._ema_vert_baseline
         self._ema_vert_g += alpha_g * (vert_bump_g - self._ema_vert_g)
 
-        dx_px = -self._ema_lat_g * cfg.gforce_sway_x
+        dx_px = horizon_dx - self._ema_lat_g * cfg.gforce_sway_x
         dy_px = horizon_dy - self._ema_lgt_g * cfg.gforce_pitch_y - self._ema_vert_g * cfg.gforce_heave_y
         roll_deg = horizon_roll_deg + self._ema_lat_g * cfg.gforce_roll_deg
         zoom_scale = 1.0 + self._ema_lgt_g * cfg.gforce_zoom
@@ -738,12 +827,14 @@ class CockpitMotionCompensator:
         max_r = cfg.max_roll_deg
         roll_deg = max(min(roll_deg, max_r), -max_r)
         zoom_scale = max(min(zoom_scale, 1.12), 0.90)
+        persp_xy = max(min(horizon_dy, max_s), -max_s) * cfg.side_trim / (focal_px * focal_px)
 
         return MotionCompensationState(
             dx_px=dx_px,
             dy_px=dy_px,
             roll_deg=roll_deg,
             zoom_scale=zoom_scale,
+            persp_xy=persp_xy,
             dpitch_deg=degrees(dpitch),
             droll_deg=degrees(droll),
             lat_g=self._ema_lat_g,
@@ -880,8 +971,13 @@ def project_to_monitor(
     cam: RearCameraParams,
     monitor_aspect: float = 16.0 / 9.0,
     fov_margin: float = 0.08,
+    extra_bottom_margin: float = 0.0,
 ) -> Tuple[float, float, bool]:
-    """Project rear-camera 3D coordinates to normalized monitor (u, v) in [0..1]."""
+    """Project rear-camera 3D coordinates to normalized monitor (u, v) in [0..1].
+
+    extra_bottom_margin keeps points below the monitor bottom "in view" so a marker
+    drawn above them (chevron over a roof) can still show its visible part.
+    """
     if z_cam <= 0.15:
         return 0.5, 0.5, False
 
@@ -893,7 +989,9 @@ def project_to_monitor(
 
     u = 0.5 + (x_cam / (z_cam * tan_half_h)) * 0.5
     v = 0.5 - (y_cam / (z_cam * tan_half_v)) * 0.5 + cam.horizon_offset
-    in_fov = (-fov_margin <= u <= 1.0 + fov_margin) and (-fov_margin <= v <= 1.0 + fov_margin)
+    in_fov = (-fov_margin <= u <= 1.0 + fov_margin) and (
+        -fov_margin <= v <= 1.0 + fov_margin + max(extra_bottom_margin, 0.0)
+    )
     return u, v, in_fov
 
 
@@ -936,6 +1034,8 @@ class RearRadarTracker:
         self._blind_right_dist: float = 0.0
         self._blind_right_cls: str = ""
         self._blind_right_hold_until: float = 0.0
+        self._side_flash_left_until: float = 0.0
+        self._side_flash_right_until: float = 0.0
 
     def reset(self) -> None:
         """Clear all temporal filter states (e.g. session change or vehicle reset)."""
@@ -949,6 +1049,8 @@ class RearRadarTracker:
         self._blind_right_dist = 0.0
         self._blind_right_cls = ""
         self._blind_right_hold_until = 0.0
+        self._side_flash_left_until = 0.0
+        self._side_flash_right_until = 0.0
 
     def set_config(self, config: RearRadarConfig) -> None:
         """Update tunable configuration live."""
@@ -962,8 +1064,14 @@ class RearRadarTracker:
         monitor_aspect: float = 16.0 / 9.0,
         track_length: float = 0.0,
         now_time: float | None = None,
+        marker_overhang_v: float = 0.0,
     ) -> RearRadarFrame:
-        """Process one telemetry tick and return ranked targets + unified CAS-M3 side arrows."""
+        """Process one telemetry tick and return ranked targets + unified CAS-M3 side arrows.
+
+        marker_overhang_v: how far (normalized monitor height) the drawn marker reaches
+        above its roof pin. A car whose roof sits below the monitor bottom (e.g. player
+        cresting a hill) stays tracked while part of its marker would still be on screen.
+        """
         cfg = self.cfg
         now = player.elapsed_time if now_time is None else now_time
 
@@ -986,6 +1094,7 @@ class RearRadarTracker:
 
         seen_slots: set[int] = set()
         candidates: list[TrackedTarget] = []
+        rtg_candidates: list[RtgMarker] = []
 
         blind_left_level = BLIND_NONE
         blind_left_dist = 999.0
@@ -1003,6 +1112,14 @@ class RearRadarTracker:
             slot_id = opp.slot_id
             seen_slots.add(slot_id)
             state = self._get_or_update_slot(slot_id, opp.driver_name, now, opp.pos_xyz)
+
+            # RTG scale covers every car within the scale's time span, however far back it is
+            # (3 s is 150-250 m at speed, well past the chevron detection range)
+            if 0.0 <= opp.time_gap_behind <= cfg.rtg_scale_max + RTG_SNAP_JUMP:
+                time_gap = self._smooth_rtg(state, opp.time_gap_behind, now)
+                if time_gap <= cfg.rtg_scale_max:
+                    rtg_candidates.append(RtgMarker(slot_id, opp.vehicle_class, time_gap))
+
             dt_slot = now - state.last_time
 
             opp_ori = opp.ori_matrix if is_valid_orientation_matrix(opp.ori_matrix) else IDENTITY_MAT3
@@ -1059,10 +1176,14 @@ class RearRadarTracker:
                     continue
 
             # Check side-by-side blind-spot overlap zone (zero dead zone!)
-            if -cfg.blind_spot_ahead_distance <= cg_rear <= cfg.blind_spot_behind_distance:
+            # Zone limits are body-to-body gaps: centre offsets minus the assumed car size.
+            rear_gap = cg_rear - cfg.blind_spot_vehicle_length   # their nose behind my tail
+            front_gap = -cg_rear - cfg.blind_spot_vehicle_length  # their tail ahead of my nose
+            if front_gap <= cfg.blind_spot_ahead_gap and rear_gap <= cfg.blind_spot_behind_gap:
                 abs_lat = abs(cg_screen_x)
-                if cfg.blind_spot_min_side <= abs_lat <= cfg.blind_spot_side_range:
-                    level = BLIND_CRITICAL if abs_lat <= cfg.blind_spot_critical_side else BLIND_NEARBY
+                side_gap = abs_lat - cfg.blind_spot_vehicle_width  # negative = widths overlap
+                if -cfg.blind_spot_max_side_overlap <= side_gap <= cfg.blind_spot_side_gap:
+                    level = BLIND_CRITICAL if side_gap <= cfg.blind_spot_critical_side_gap else BLIND_NEARBY
                     if cg_screen_x < 0.0:
                         if level > blind_left_level or (level == blind_left_level and abs_lat < blind_left_dist):
                             blind_left_level = level
@@ -1073,6 +1194,16 @@ class RearRadarTracker:
                             blind_right_level = level
                             blind_right_dist = abs_lat
                             blind_right_cls = opp.vehicle_class
+
+                    # Entry alert: this car just joined my side (was not there, or was on the other side)
+                    side_dir = OVERTAKE_LEFT if cg_screen_x < 0.0 else OVERTAKE_RIGHT
+                    if state.side_last_dir != side_dir or (now - state.side_last_seen) > SIDE_ENTRY_REARM:
+                        if side_dir == OVERTAKE_LEFT:
+                            self._side_flash_left_until = now + cfg.side_entry_flash_time
+                        else:
+                            self._side_flash_right_until = now + cfg.side_entry_flash_time
+                    state.side_last_dir = side_dir
+                    state.side_last_seen = now
 
             # Physical bumper-to-bumper longitudinal distance (decoupled from optical camera depth!)
             bumper_dist = cg_rear - camera.bumper_distance_offset
@@ -1128,7 +1259,9 @@ class RearRadarTracker:
 
             # Transform into virtual rear-mirror optical frame & project onto monitor
             x_cam, y_cam, z_cam = local_to_camera_frame(proj_left, proj_up, proj_rear, camera)
-            u, v, in_fov = project_to_monitor(x_cam, y_cam, z_cam, camera, monitor_aspect)
+            u, v, in_fov = project_to_monitor(
+                x_cam, y_cam, z_cam, camera, monitor_aspect, extra_bottom_margin=marker_overhang_v
+            )
             if not in_fov:
                 state.last_time = now
                 state.last_pos = opp.pos_xyz
@@ -1216,6 +1349,7 @@ class RearRadarTracker:
                     urgency=urgency,
                     proximity_scale=prox_scale,
                     is_yellow=opp.is_yellow,
+                    time_gap=opp.time_gap_behind,
                     raw_lateral_speed=state.ema_v_lat_raw,
                     corr_lateral_speed=state.ema_v_lat_corr,
                     fd_lateral_speed=state.ema_v_lat_fd,
@@ -1231,8 +1365,9 @@ class RearRadarTracker:
                 if stale_id not in seen_slots:
                     del self._slots[stale_id]
 
-        # Sort highest urgency first, cap to max_tracked_vehicles
-        candidates.sort(key=lambda t: t.urgency, reverse=True)
+        # Track cars in their order behind the player: nearest first, cap to max_tracked_vehicles.
+        # (Ranking by urgency let far fast-closing cars push the car right behind off the monitor.)
+        candidates.sort(key=lambda t: t.distance)
         debug_targets = tuple(candidates[:5])
         top_targets = candidates[: cfg.max_tracked_vehicles]
         for rank, target in enumerate(candidates[:5]):
@@ -1297,18 +1432,26 @@ class RearRadarTracker:
                     right_arrow_mode = SIDE_ARROW_OVERTAKE
                     right_arrow_cls = target.vehicle_class
 
+        # Car at my side: flash while it has just joined, then steady
         if blind_left_level != BLIND_NONE and left_arrow_mode == SIDE_ARROW_NONE:
-            left_arrow_mode = SIDE_ARROW_SIDE_BY_SIDE
+            left_arrow_mode = (
+                SIDE_ARROW_SIDE_FLASH if now < self._side_flash_left_until else SIDE_ARROW_SIDE_BY_SIDE
+            )
             left_arrow_cls = blind_left_cls
         if blind_right_level != BLIND_NONE and right_arrow_mode == SIDE_ARROW_NONE:
-            right_arrow_mode = SIDE_ARROW_SIDE_BY_SIDE
+            right_arrow_mode = (
+                SIDE_ARROW_SIDE_FLASH if now < self._side_flash_right_until else SIDE_ARROW_SIDE_BY_SIDE
+            )
             right_arrow_cls = blind_right_cls
 
-        # Painter's algorithm order: lowest priority / furthest first, #1 threat last (drawn on top)
+        # Painter's algorithm order: furthest first, nearest car last (drawn on top)
         draw_ordered = tuple(reversed(top_targets))
+
+        rtg_candidates.sort(key=lambda m: m.time_gap)
 
         return RearRadarFrame(
             targets=draw_ordered,
+            rtg_markers=tuple(rtg_candidates[: cfg.rtg_max_vehicles]),
             blind_spot=BlindSpotState(
                 left_level=blind_left_level,
                 left_distance=blind_left_dist if blind_left_level else 0.0,
@@ -1331,6 +1474,24 @@ class RearRadarTracker:
             debug_targets=debug_targets,
             player_yaw_rate=player.local_rot[1],
         )
+
+    def _smooth_rtg(self, state: _SlotFilterState, raw_gap: float, now: float) -> float:
+        """dt-aware EMA of the stepped (~5 Hz scoring) real time gap, snapping on jumps or re-entry."""
+        tau = self.cfg.rtg_smoothing_time
+        dt = now - state.rtg_time
+        if (
+            state.rtg_time < 0.0
+            or tau <= 1e-4
+            or dt < 0.0
+            or dt > RTG_SNAP_ABSENT_TIME
+            or abs(raw_gap - state.rtg_raw) > RTG_SNAP_JUMP
+        ):
+            state.ema_rtg = raw_gap
+        else:
+            state.ema_rtg += (1.0 - exp(-min(dt, 0.25) / tau)) * (raw_gap - state.ema_rtg)
+        state.rtg_raw = raw_gap
+        state.rtg_time = now
+        return state.ema_rtg
 
     def _get_or_update_slot(
         self, slot_id: int, driver_name: str, now: float, pos: Vec3
@@ -1364,13 +1525,19 @@ class RearRadarTracker:
             v_close_kph = v_close * 3.6
             caut_kph = cfg.caution_closing_speed_kph
             crit_kph = max(cfg.critical_closing_speed_kph, caut_kph)
+            range_mult = cfg.faster_class_threat_distance_multiplier if is_faster else 1.0
+            caut_max = cfg.caution_max_distance * range_mult
+            crit_max = min(cfg.critical_max_distance * range_mult, caut_max)
 
-            if v_close_kph >= crit_kph:
+            if v_close_kph >= crit_kph and dist <= crit_max:
                 raw_threat = THREAT_CRITICAL
                 reason = f"dv>={crit_kph:.0f}kph"
-            elif v_close_kph >= caut_kph:
+            elif v_close_kph >= caut_kph and dist <= caut_max:
                 raw_threat = THREAT_CAUTION
-                reason = f"dv>={caut_kph:.0f}kph"
+                reason = f"dv>={caut_kph:.0f}kph" if v_close_kph < crit_kph else f"d>{crit_max:.0f}m"
+            elif v_close_kph >= caut_kph:
+                raw_threat = THREAT_SAFE
+                reason = f"d>{caut_max:.0f}m"
             else:
                 raw_threat = THREAT_SAFE
                 reason = f"dv<{caut_kph:.0f}kph"
@@ -1386,9 +1553,10 @@ class RearRadarTracker:
                 return prev, f"hold({state.threat_hold_until - now:.2f}s)"
 
             drop_mult = max(1.0 - cfg.hysteresis_margin, 0.5)
-            if prev == THREAT_CRITICAL and v_close_kph >= crit_kph * drop_mult:
+            range_hyst = 1.0 + cfg.hysteresis_margin
+            if prev == THREAT_CRITICAL and v_close_kph >= crit_kph * drop_mult and dist <= crit_max * range_hyst:
                 return THREAT_CRITICAL, "hyst_crit"
-            if prev == THREAT_CAUTION and v_close_kph >= caut_kph * drop_mult:
+            if prev == THREAT_CAUTION and v_close_kph >= caut_kph * drop_mult and dist <= caut_max * range_hyst:
                 return THREAT_CAUTION, "hyst_caut"
 
             state.threat_level = raw_threat
@@ -1478,6 +1646,13 @@ class RearRadarTracker:
 
         raw_dir = OVERTAKE_NONE
         reason = "none"
+
+        # Same/slower class: no predictive arrow, they alert once at my side (side monitor)
+        if cfg.overtake_arrow_faster_class_only and not is_faster:
+            state.overtake_dir = OVERTAKE_NONE
+            state.overtake_pending_dir = OVERTAKE_NONE
+            state.overtake_hold_until = 0.0
+            return OVERTAKE_NONE, x_pred, "class:side_alert_only"
 
         # In Speed Delta mode, >= 10 km/h closing (Yellow) with short TTC can legitimately overtake
         threat_blocked = (
@@ -1676,6 +1851,7 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
                 urgency=80.0,
                 rank=0,
                 proximity_scale=0.72 + 0.58 * p,
+                time_gap=dist1 / 62.0,
             )
         )
     elif phase < 11.0:
@@ -1706,6 +1882,7 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
             urgency=40.0,
             rank=1,
             proximity_scale=0.92,
+            time_gap=dist2 / 58.0,
         )
     )
 
@@ -1730,6 +1907,7 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
             urgency=12.0,
             rank=2,
             proximity_scale=0.72,
+            time_gap=dist3 / 55.0,
         )
     )
 
@@ -1738,7 +1916,7 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
         blind_right_cls = "GT3"
 
     max_cap = config.max_tracked_vehicles if config else 3
-    targets.sort(key=lambda t: t.urgency, reverse=True)
+    targets.sort(key=lambda t: t.distance)
     targets = targets[:max_cap]
     for rank, t in enumerate(targets):
         t.rank = rank
@@ -1774,8 +1952,15 @@ def generate_demo_frame(elapsed_sec: float, config: RearRadarConfig | None = Non
         right_mode = SIDE_ARROW_SIDE_BY_SIDE
         right_cls = blind_right_cls
 
+    rtg_max = config.rtg_scale_max if config else 3.0
+    rtg_markers = sorted(
+        (RtgMarker(t.slot_id, t.vehicle_class, t.time_gap) for t in targets if t.time_gap <= rtg_max),
+        key=lambda m: m.time_gap,
+    )
+
     return RearRadarFrame(
         targets=tuple(reversed(targets)),
+        rtg_markers=tuple(rtg_markers),
         blind_spot=BlindSpotState(
             left_level=blind_left,
             left_distance=2.1 if blind_left else 0.0,

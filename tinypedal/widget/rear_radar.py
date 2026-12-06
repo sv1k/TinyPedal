@@ -85,6 +85,7 @@ from ..process.rear_radar import (
     SIDE_ARROW_NONE,
     SIDE_ARROW_OVERTAKE,
     SIDE_ARROW_SIDE_BY_SIDE,
+    SIDE_ARROW_SIDE_FLASH,
     THREAT_CAUTION,
     THREAT_CRITICAL,
     THREAT_SAFE,
@@ -107,6 +108,7 @@ from ..process.rear_radar import (
     local_to_camera_frame,
     project_to_monitor,
     read_lmu_mirror_settings,
+    real_time_gap_behind,
 )
 from ..setting.default_rear_radar import DEFAULT_QUAD, new_rear_radar_profile
 from ..userfile.rear_radar_log import RearRadarSessionRecorder, serialize_frame_record
@@ -118,6 +120,20 @@ CORNER_LABELS = ("TL", "TR", "BR", "BL")
 QUAD_PADDING_PX = 18
 HANDLE_RADIUS_PX = 10
 HANDLE_HIT_RADIUS_PX = 18
+# While recording: auto screenshot at strong dash motion (for offline fitting of the motion model)
+AUTO_MARK_SHIFT_PX = 12.0
+AUTO_MARK_ROLL_DEG = 1.5
+AUTO_MARK_INTERVAL = 2.0
+
+# Scale geometry in normalized monitor v (0 = top, 1 = bottom): v = zero_v - value * v_per_unit.
+# Measured from the in-game Bosch display of the McLaren 720S GT3 Evo, so overlay ticks
+# and diamonds sit on the printed scale marks for any configured maximum or step.
+DISTANCE_SCALE_ZERO_V = 0.850
+DISTANCE_SCALE_V_PER_M = 0.00772
+RTG_SCALE_ZERO_V = 0.855
+RTG_SCALE_V_PER_S = 0.2266
+SCALE_MIN_V = 0.02  # ticks/diamonds outside the monitor are not drawn
+SCALE_MAX_V = 0.98
 
 
 def _event_pos(event) -> QPointF:
@@ -368,7 +384,12 @@ class RearRadarDebugWindow(QWidget):
     _THREAT_NAME = {THREAT_SAFE: "SAFE", THREAT_CAUTION: "CAUT", THREAT_CRITICAL: "CRIT"}
     _ARROW_NAME = {OVERTAKE_NONE: "NONE", OVERTAKE_LEFT: "LEFT", OVERTAKE_RIGHT: "RGHT"}
     _BLIND_NAME = {BLIND_NONE: "-", BLIND_NEARBY: "NEAR", BLIND_CRITICAL: "CRIT"}
-    _SIDE_ARROW_NAME = {SIDE_ARROW_NONE: "-", SIDE_ARROW_SIDE_BY_SIDE: "SIDE", SIDE_ARROW_OVERTAKE: "OVRT"}
+    _SIDE_ARROW_NAME = {
+        SIDE_ARROW_NONE: "-",
+        SIDE_ARROW_SIDE_BY_SIDE: "SIDE",
+        SIDE_ARROW_OVERTAKE: "OVRT",
+        SIDE_ARROW_SIDE_FLASH: "FLSH",
+    }
 
     def __init__(
         self,
@@ -641,6 +662,8 @@ class Realtime(Overlay):
         self._color_blind_critical = QColor(self.wcfg["blind_spot_critical_color"])
         self._color_cal_grid = QColor(self.wcfg["calibration_grid_color"])
         self._color_cal_bg = QColor(self.wcfg["calibration_background_color"])
+        self._show_debug_border: bool = bool(self.wcfg["show_debug_border"])
+        self._color_debug_border = QColor(self.wcfg["debug_border_color"])
 
         self._lcd_enabled = bool(self.wcfg["enable_lcd_effect"])
         self._lcd_width = max(int(self.wcfg["lcd_resolution_width"]), 120)
@@ -705,6 +728,8 @@ class Realtime(Overlay):
         # Runtime frame & timing state
         self._frame: RearRadarFrame = RearRadarFrame()
         self._visible_for_car: bool = False
+        self._hide_in_qualifying: bool = bool(self.wcfg["enable_auto_hide_in_qualifying"])
+        self._session_hidden: bool = False
         self._demo_start_time: float = monotonic()
         self._last_tick_time: float = monotonic()
         self._ema_fps: float = 60.0
@@ -726,6 +751,8 @@ class Realtime(Overlay):
         self._rec_burst_interval: float = max(float(self.wcfg["record_mark_burst_interval"]), 0.05)
         self._rec_max_opp_dist: float = max(float(self.wcfg["record_maximum_opponent_distance"]), 30.0)
         self._show_rec_indicator: bool = bool(self.wcfg["show_record_indicator"])
+        self._rec_auto_motion: bool = bool(self.wcfg["enable_record_auto_mark_on_motion"])
+        self._rec_last_auto_mark: float = 0.0
 
         # Calibration mode state
         self._calibrating: bool = False
@@ -969,7 +996,7 @@ class Realtime(Overlay):
             super().setVisible(False)
             return
         # Only show in normal driving mode if current car has an enabled profile
-        super().setVisible(self._visible_for_car)
+        super().setVisible(self._visible_for_car and not self._session_hidden)
 
     def post_update(self):
         """Clear targets and reset motion filter when leaving track."""
@@ -1012,6 +1039,8 @@ class Realtime(Overlay):
         self._refresh_car_profile(force=False)
         if not self._visible_for_car or self._homography is None:
             return
+        if self._update_session_hidden():
+            return
 
         # Reset temporal filters if player reset vehicle or switched sessions
         resets = realtime_state.resets
@@ -1043,7 +1072,40 @@ class Realtime(Overlay):
         self._apply_live_motion_transform()
         self._push_debug_frame(sim_time)
         self.update()
+        self._auto_mark_on_motion(now)
         self._process_pending_bursts(now)
+
+    def _update_session_hidden(self) -> bool:
+        """Hide whole widget in qualifying; return True while hidden.
+
+        LMU qualifying makes other cars invisible while they stay on track in
+        telemetry, so markers and warnings would track ghost cars.
+        """
+        hidden = self._hide_in_qualifying and api.read.session.session_type() == 2
+        if hidden != self._session_hidden:
+            self._session_hidden = hidden
+            self._tracker.reset()
+            self._frame = RearRadarFrame()
+            self.setVisible(not hidden)
+        return hidden
+
+    def _auto_mark_on_motion(self, now: float) -> None:
+        """While recording, grab a monitor screenshot when the dash moves strongly.
+
+        Elevation changes, kerbs and camber transitions are where the compensation model is
+        tested hardest; these frames let tools/fit_dash_motion.py measure the real dash
+        position against the overlay without pressing MARK by hand.
+        """
+        if not self._rec_auto_motion or not self._recorder.is_recording:
+            return
+        motion = self._motion_state
+        if abs(motion.dy_px) < AUTO_MARK_SHIFT_PX and abs(motion.droll_deg) < AUTO_MARK_ROLL_DEG:
+            return
+        if now - self._rec_last_auto_mark < AUTO_MARK_INTERVAL:
+            return
+        self._rec_last_auto_mark = now
+        self._rec_mark_id += 1
+        self._capture_mark_snapshot(self._rec_mark_id, burst_idx=0, now=now, note="auto_motion")
 
     def _refresh_lmu_mirror_settings(self, now: float, force: bool = False) -> None:
         """Read LMU Rearview Width/Height from Settings.JSON every ~2s (or use manual overrides)."""
@@ -1157,6 +1219,8 @@ class Realtime(Overlay):
             veh_read.acceleration_longitudinal(),
         )
         plr_elapsed = tim_read.elapsed()
+        plr_laptime = tim_read.estimated_laptime()
+        plr_time_into = tim_read.estimated_time_into()
 
         if update_motion:
             self._motion_state = self._motion_comp.update(
@@ -1178,7 +1242,7 @@ class Realtime(Overlay):
             local_vel=plr_vel,
             speed=veh_read.speed(),
             lap_distance=lap_read.distance(),
-            estimated_laptime=tim_read.estimated_laptime(),
+            estimated_laptime=plr_laptime,
             is_yellow=False,
             has_local_vel=not is_acc,
             local_rot=plr_rot,
@@ -1234,6 +1298,9 @@ class Realtime(Overlay):
                     estimated_laptime=est_lap,
                     is_yellow=is_yellow,
                     has_local_vel=not is_acc,
+                    time_gap_behind=real_time_gap_behind(
+                        plr_time_into, tim_read.estimated_time_into(idx), plr_laptime
+                    ),
                 )
             )
 
@@ -1244,6 +1311,7 @@ class Realtime(Overlay):
             monitor_aspect=self._monitor_aspect,
             track_length=track_length,
             now_time=now,
+            marker_overhang_v=self._marker_overhang_v(),
         )
 
         if self._recorder.is_recording:
@@ -1282,6 +1350,20 @@ class Realtime(Overlay):
     # ------------------------------------------------------------------
     # Per-car profile & geometry management
     # ------------------------------------------------------------------
+
+    def _marker_overhang_v(self) -> float:
+        """Max normalized height a marker + class tag reaches above its roof pin.
+
+        Mirrors the geometry in _draw_target_marker at the largest proximity scale (1.35),
+        so cars whose roof dropped below the monitor keep their visible marker part.
+        """
+        s = self._marker_scale * 1.35
+        aspect = max(self._monitor_aspect, 0.5)
+        if self._marker_style == MARKER_STYLE_TRIANGLE:
+            body = 0.104 * s * aspect
+        else:
+            body = (0.0075 * 3.8 + 0.064 + 0.044) * s * aspect
+        return body + 0.06  # class tag above the body
 
     def _detect_vehicle_model(self) -> str:
         """Read current vehicle model name cleanly (empty if not in session)."""
@@ -1335,6 +1417,15 @@ class Realtime(Overlay):
         screen_quad = _normalized_to_screen_quad(profile.get("quad", DEFAULT_QUAD), self._screen_geom)
         self._apply_screen_quad(profile, screen_quad, full_screen)
 
+    def _calibration_window_geometry(self) -> QRect:
+        """Calibration window area: all monitors of the virtual desktop (fallback: profile screen)."""
+        screen = _find_screen(self._cal_profile.get("screen_name", "") if self._cal_profile else "")
+        if screen is not None:
+            virtual = screen.virtualGeometry()
+            if virtual.isValid() and virtual.contains(self._screen_geom):
+                return virtual
+        return QRect(self._screen_geom)
+
     def _window_margin_px(self) -> int:
         """Margin around quad bounding box so motion-compensated shifts/rolls never clip."""
         motion_pad = int(ceil(self._motion_cfg.max_shift_px)) + 16 if self._motion_cfg.enabled else 0
@@ -1361,10 +1452,13 @@ class Realtime(Overlay):
                 self.move(0, 0)
                 self.resize(win_w, win_h)
             else:
-                win_x = self._screen_geom.x()
-                win_y = self._screen_geom.y()
-                win_w = self._screen_geom.width()
-                win_h = self._screen_geom.height()
+                # Span the whole virtual desktop so corners can be dragged onto a
+                # neighbouring monitor (e.g. rear screen continuing on a side monitor)
+                cal_geom = self._calibration_window_geometry()
+                win_x = cal_geom.x()
+                win_y = cal_geom.y()
+                win_w = cal_geom.width()
+                win_h = cal_geom.height()
                 self.move(win_x, win_y)
                 self.resize(win_w, win_h)
         else:
@@ -1446,7 +1540,7 @@ class Realtime(Overlay):
         return path
 
     def _rebuild_flat_caches_if_needed(self) -> None:
-        """Pre-render flat static distance/TTC scale sheet and LCD scanline overlay once per aspect/config."""
+        """Pre-render flat static distance/RTG scale sheet and LCD scanline overlay once per aspect/config."""
         sheet_w = self._lcd_width if self._lcd_enabled else 1024
         sheet_h = max(int(round(sheet_w / max(self._monitor_aspect, 0.5))), 72)
         self._lcd_size = (sheet_w, sheet_h)
@@ -1477,7 +1571,7 @@ class Realtime(Overlay):
         else:
             self._lcd_scanline_pixmap = None
 
-        if not self.wcfg["show_distance_scale"] and not self.wcfg["show_ttc_scale"]:
+        if not self.wcfg["show_distance_scale"] and not self.wcfg["show_rtg_scale"]:
             self._flat_scale_pixmap = None
             self._flat_scale_key = None
             return
@@ -1490,9 +1584,9 @@ class Realtime(Overlay):
             bool(self.wcfg["show_distance_scale"]),
             float(self.wcfg["distance_scale_maximum"]),
             float(self.wcfg["distance_scale_step"]),
-            bool(self.wcfg["show_ttc_scale"]),
-            float(self.wcfg["ttc_scale_maximum"]),
-            float(self.wcfg["ttc_scale_step"]),
+            bool(self.wcfg["show_rtg_scale"]),
+            float(self.wcfg["rtg_scale_maximum"]),
+            float(self.wcfg["rtg_scale_step"]),
         )
         if key == self._flat_scale_key and self._flat_scale_pixmap is not None:
             return
@@ -1510,10 +1604,6 @@ class Realtime(Overlay):
         scale_font.setPixelSize(max(int(round(sheet_h * 0.062)), 9))
         sp.setFont(scale_font)
         fm = QFontMetrics(scale_font)
-
-        top_y = sheet_h * 0.08
-        bot_y = sheet_h * 0.90
-        span_y = bot_y - top_y
 
         outline_w = max(sheet_h * 0.010, 1.5)
         fg_w = max(sheet_h * 0.005, 1.0)
@@ -1549,8 +1639,11 @@ class Realtime(Overlay):
             label_x = sheet_w * 0.042
             val = 0.0
             while val <= max_d + 1e-4:
-                frac = val / max_d
-                y = bot_y - frac * span_y
+                v = DISTANCE_SCALE_ZERO_V - val * DISTANCE_SCALE_V_PER_M
+                if not SCALE_MIN_V <= v <= SCALE_MAX_V:
+                    val += step_d
+                    continue
+                y = sheet_h * v
                 sp.setPen(outline_pen)
                 sp.drawLine(QPointF(tick_x0, y), QPointF(tick_x1, y))
                 sp.setPen(fg_pen)
@@ -1563,17 +1656,20 @@ class Realtime(Overlay):
             draw_outlined_text(tick_x0, sheet_h * 0.965, "m", align_right=False)
             sp.setFont(scale_font)
 
-        # Right scale: TTC [s] (0 at bottom -> max at top)
-        if self.wcfg["show_ttc_scale"]:
-            max_t = max(float(self.wcfg["ttc_scale_maximum"]), 0.5)
-            step_t = max(float(self.wcfg["ttc_scale_step"]), 0.25)
+        # Right scale: RTG real time gap [s] (0 at bottom -> max at top)
+        if self.wcfg["show_rtg_scale"]:
+            max_t = max(float(self.wcfg["rtg_scale_maximum"]), 0.5)
+            step_t = max(float(self.wcfg["rtg_scale_step"]), 0.25)
             tick_x1 = sheet_w * 0.988
             tick_x0 = sheet_w * 0.968
             label_x = sheet_w * 0.956
             val = 0.0
             while val <= max_t + 1e-4:
-                frac = val / max_t
-                y = bot_y - frac * span_y
+                v = RTG_SCALE_ZERO_V - val * RTG_SCALE_V_PER_S
+                if not SCALE_MIN_V <= v <= SCALE_MAX_V:
+                    val += step_t
+                    continue
+                y = sheet_h * v
                 sp.setPen(outline_pen)
                 sp.drawLine(QPointF(tick_x0, y), QPointF(tick_x1, y))
                 sp.setPen(fg_pen)
@@ -1584,7 +1680,7 @@ class Realtime(Overlay):
             unit_font = QFont(scale_font)
             unit_font.setPixelSize(max(int(round(sheet_h * 0.048)), 8))
             sp.setFont(unit_font)
-            draw_outlined_text(tick_x1, sheet_h * 0.965, "TTC[s]", align_right=True)
+            draw_outlined_text(tick_x1, sheet_h * 0.965, "RTG[s]", align_right=True)
 
         sp.end()
         self._flat_scale_pixmap = sheet
@@ -1822,8 +1918,8 @@ class Realtime(Overlay):
     def mouseMoveEvent(self, event):
         if self._calibrating and self._cal_profile is not None:
             pos = _event_pos(event)
-            origin_x = float(self._screen_geom.x())
-            origin_y = float(self._screen_geom.y())
+            # Local widget pos -> global desktop pos (window may span several monitors)
+            origin_x, origin_y = self._win_origin
 
             if self._cal_drag_corner >= 0:
                 candidate = list(self._cal_quad_screen)
@@ -1994,6 +2090,9 @@ class Realtime(Overlay):
 
         painter.restore()
 
+        if not self._calibrating and self._show_debug_border and len(self._local_quad) == 4:
+            self._draw_debug_border(painter)
+
         # 2. Unclipped calibration handles & quad border
         if self._calibrating:
             self._draw_calibration_handles(painter)
@@ -2083,8 +2182,8 @@ class Realtime(Overlay):
         """Draw scale pips, tracked target markers, and unified CAS-M3 left/right side arrows."""
         frame = self._frame
 
-        if self.wcfg["show_scale_pips"] and frame.targets:
-            self._draw_scale_pips(painter, map_pt, frame.targets, stroke_scale)
+        if self.wcfg["show_scale_pips"] and (frame.targets or frame.rtg_markers):
+            self._draw_scale_pips(painter, map_pt, frame, stroke_scale)
 
         for target in frame.targets:
             self._draw_target_marker(painter, map_pt, target, stroke_scale, lcd_buf_h)
@@ -2134,54 +2233,56 @@ class Realtime(Overlay):
         self,
         painter: QPainter,
         map_pt: Callable[[float, float], QPointF],
-        targets: Sequence[TrackedTarget],
+        frame: RearRadarFrame,
         stroke_scale: float,
     ) -> None:
-        """Draw live distance & TTC pips along left and right scales."""
+        """Draw live distance & RTG (real time gap) diamonds along left and right scales.
+
+        Diamonds always use the car's class color (never threat color), so classes
+        stay distinguishable on both scales. Distance diamonds follow the tracked
+        chevron targets; RTG diamonds follow frame.rtg_markers, which reach past the
+        chevron detection range.
+        """
         max_d = max(float(self.wcfg["distance_scale_maximum"]), 10.0)
-        max_t = max(float(self.wcfg["ttc_scale_maximum"]), 0.5)
-        top_v = 0.08
-        bot_v = 0.90
-        span_v = bot_v - top_v
+        max_t = max(float(self.wcfg["rtg_scale_maximum"]), 0.5)
 
         outline_pen = QPen(self._color_outline, max(self._outline_width * 0.65 * stroke_scale, 1.0))
         outline_pen.setJoinStyle(Qt.MiterJoin)
 
-        for target in targets:
-            is_primary = target.rank == 0
-            alpha = 1.0 if is_primary else self._secondary_opacity
-            fill = self._threat_color(target.threat_level)
-            size_u = 0.017 if is_primary else 0.012
-            size_v = size_u * self._monitor_aspect
+        def diamond(center_u: float, v_pos: float, half_u: float, half_v: float) -> QPolygonF:
+            return self._poly(map_pt, (
+                (center_u, v_pos - half_v),
+                (center_u + half_u, v_pos),
+                (center_u, v_pos + half_v),
+                (center_u - half_u, v_pos),
+            ))
 
+        def draw(class_name: str, is_primary: bool, v_pos: float, on_left: bool) -> None:
+            if not SCALE_MIN_V <= v_pos <= SCALE_MAX_V:
+                return
+            fill, _ = self._class_style(class_name)
+            size_u = 0.0221 if is_primary else 0.0156
+            half_u = size_u * 0.8
+            half_v = size_u * self._monitor_aspect * 0.8
+            center_u = (0.008 + half_u) if on_left else (0.992 - half_u)
             painter.save()
-            painter.setOpacity(alpha)
+            painter.setOpacity(1.0 if is_primary else self._secondary_opacity)
             painter.setPen(outline_pen)
             painter.setBrush(QBrush(fill))
-
-            if 0.0 <= target.distance <= max_d:
-                frac = min(max(target.distance / max_d, 0.0), 1.0)
-                v_pos = bot_v - frac * span_v
-                u_base = 0.008
-                pip = self._poly(map_pt, (
-                    (u_base, v_pos - size_v * 0.75),
-                    (u_base + size_u * 1.4, v_pos),
-                    (u_base, v_pos + size_v * 0.75),
-                ))
-                painter.drawPolygon(pip)
-
-            if isfinite(target.ttc) and 0.0 <= target.ttc <= max_t:
-                frac = min(max(target.ttc / max_t, 0.0), 1.0)
-                v_pos = bot_v - frac * span_v
-                u_base = 0.992
-                pip = self._poly(map_pt, (
-                    (u_base, v_pos - size_v * 0.75),
-                    (u_base - size_u * 1.4, v_pos),
-                    (u_base, v_pos + size_v * 0.75),
-                ))
-                painter.drawPolygon(pip)
-
+            painter.drawPolygon(diamond(center_u, v_pos, half_u, half_v))
             painter.restore()
+
+        for target in frame.targets:
+            if 0.0 <= target.distance <= max_d:
+                v_pos = DISTANCE_SCALE_ZERO_V - target.distance * DISTANCE_SCALE_V_PER_M
+                draw(target.vehicle_class, target.rank == 0, v_pos, on_left=True)
+
+        # Nearest gap is drawn last (on top) and at full size
+        for idx in range(len(frame.rtg_markers) - 1, -1, -1):
+            marker = frame.rtg_markers[idx]
+            if 0.0 <= marker.time_gap <= max_t:
+                v_pos = RTG_SCALE_ZERO_V - marker.time_gap * RTG_SCALE_V_PER_S
+                draw(marker.vehicle_class, idx == 0, v_pos, on_left=False)
 
     def _draw_target_marker(
         self,
@@ -2301,7 +2402,7 @@ class Realtime(Overlay):
         """Draw compact multiclass badge (e.g. HY, LMP2) scaled to LCD or screen resolution."""
         if not alias:
             return
-        pt = map_pt(u, max(v, 0.08))
+        pt = map_pt(u, v)  # no clamp: the tag moves with its marker and is clipped by the bezel
         painter.save()
         if lcd_buf_h > 0:
             font = QFont(self._font_badge)
@@ -2344,7 +2445,11 @@ class Realtime(Overlay):
         flash_on: bool,
         stroke_scale: float,
     ) -> None:
-        """Draw unified Bosch CAS-M3 left/right arrows (flashing = overtake, steady = side-by-side, supports 3-wide)."""
+        """Draw unified left/right arrows (supports 3-wide).
+
+        Flashing overtake color = faster car committing to a pass. Flashing side color = car
+        just joined my side. Steady = car still at my side (red very close, orange further out).
+        """
         sa = frame.side_arrows
         if sa.left_mode == SIDE_ARROW_NONE and sa.right_mode == SIDE_ARROW_NONE:
             return
@@ -2378,8 +2483,8 @@ class Realtime(Overlay):
             elif not show_blind:
                 continue
 
-            # Flashing for active overtake, solid/steady for side-by-side
-            if mode == SIDE_ARROW_OVERTAKE and self._flash_enabled and not flash_on:
+            # Flashing for active overtake and for a car that just joined my side, steady after
+            if mode in (SIDE_ARROW_OVERTAKE, SIDE_ARROW_SIDE_FLASH) and self._flash_enabled and not flash_on:
                 continue
 
             if direction == OVERTAKE_LEFT:
@@ -2458,6 +2563,22 @@ class Realtime(Overlay):
             if in_l or in_r:
                 painter.drawLine(self._map_pt(ul, vl), self._map_pt(ur, vr))
 
+        painter.restore()
+
+    def _draw_debug_border(self, painter: QPainter) -> None:
+        """Draw temporary debug border on left, bottom and right quad edges (unclipped)."""
+        # Top edge (TL->TR) is intentionally skipped: tools/fit_dash_motion.py measures
+        # the real monitor top bezel edge in screenshots, and a bright line there
+        # would be detected as the bezel.
+        tl, tr, br, bl = (QPointF(x, y) for x, y in self._local_quad)
+        painter.save()
+        # Dashed: the gaps let tools/fit_dash_motion.py see the real screen edge behind the line
+        pen = QPen(self._color_debug_border, 2.0, Qt.CustomDashLine)
+        pen.setDashPattern([4.0, 8.0])
+        painter.setPen(pen)
+        painter.drawLine(bl, tl)
+        painter.drawLine(br, bl)
+        painter.drawLine(tr, br)
         painter.restore()
 
     def _draw_calibration_handles(self, painter: QPainter) -> None:
