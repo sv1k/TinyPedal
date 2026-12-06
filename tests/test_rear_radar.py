@@ -31,8 +31,6 @@ from tinypedal.process.rear_radar import (
     SIDE_ARROW_SIDE_FLASH,
     THREAT_CAUTION,
     THREAT_CRITICAL,
-    THREAT_MODE_DISTANCE_TTC,
-    THREAT_MODE_SPEED_DELTA,
     THREAT_SAFE,
     CockpitMotionCompensator,
     MotionCompensationConfig,
@@ -64,12 +62,6 @@ from tinypedal.setting.default_rear_radar import (
     validate_rear_radar_profiles,
 )
 from tinypedal.setting.default_widget import WIDGET_DEFAULT
-from tinypedal.userfile.rear_radar_log import (
-    RearRadarSessionRecorder,
-    load_rear_radar_log,
-    serialize_frame_record,
-)
-from tools.analyze_rear_radar_log import analyze_session, replay_frames
 
 
 def _make_vehicle(
@@ -88,7 +80,6 @@ def _make_vehicle(
     est_laptime: float = 120.0,
     has_local_vel: bool = True,
     local_rot: tuple[float, float, float] = (0.0, 0.0, 0.0),
-    local_accel: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> VehicleSample:
     ori = make_orientation_matrix_ypr(yaw, pitch, roll)
     speed = math.hypot(*local_vel)
@@ -107,7 +98,6 @@ def _make_vehicle(
         estimated_laptime=est_laptime,
         has_local_vel=has_local_vel,
         local_rot=local_rot,
-        local_accel=local_accel,
     )
 
 
@@ -249,7 +239,7 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         )
 
     def test_front_bumper_distance_and_safe_caution_critical_progression(self):
-        cfg = RearRadarConfig(velocity_smoothing_tau=0.0, threat_mode=THREAT_MODE_SPEED_DELTA)
+        cfg = RearRadarConfig(velocity_smoothing_tau=0.0)
         tracker = RearRadarTracker(cfg)
         plr = _make_vehicle(slot_id=0, is_player=True, pos=(0.0, 0.0, 0.0), local_vel=(0.0, 0.0, -50.0), t=10.0)
 
@@ -276,12 +266,6 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         opp_crit = _make_vehicle(slot_id=1, driver="Opp1", pos=(0.0, 0.0, 26.0), local_vel=(0.0, 0.0, -56.0), t=11.5)
         frame = tracker.update(plr, [opp_crit], self.cam, now_time=11.5)
         self.assertEqual(frame.targets[0].threat_level, THREAT_CRITICAL)
-
-        # Distance & TTC optional mode still behaves as expected
-        tracker_ttc = RearRadarTracker(RearRadarConfig(velocity_smoothing_tau=0.0, threat_mode=THREAT_MODE_DISTANCE_TTC))
-        opp_ttc_caut = _make_vehicle(slot_id=2, driver="Opp2", pos=(0.0, 0.0, 44.0), local_vel=(0.0, 0.0, -65.0), t=10.0)
-        f_ttc = tracker_ttc.update(plr, [opp_ttc_caut], self.cam, now_time=10.0)
-        self.assertEqual(f_ttc.targets[0].threat_level, THREAT_CAUTION)
 
     def test_speed_delta_threat_is_capped_by_distance(self):
         """Regression: same-class car far behind closing fast under my braking is not a red/yellow threat."""
@@ -828,8 +812,6 @@ class TestRearRadarTrackerStateMachine(unittest.TestCase):
         # Painter's order is furthest first: third, second, next
         self.assertEqual([t.slot_id for t in frame.targets], [23, 22, 21])
         self.assertEqual([t.rank for t in frame.targets], [2, 1, 0])
-        # Diagnostics list keeps the same nearest-first order
-        self.assertEqual([t.slot_id for t in frame.debug_targets], [21, 22, 23, 24, 25])
 
     def test_faster_class_detection_laptime_and_fallback(self):
         self.assertTrue(is_faster_vehicle_class("Hypercar", 102.0, "GT3", 120.0))
@@ -869,8 +851,6 @@ class TestRearRadarProfilesAndConfig(unittest.TestCase):
         wcfg = WIDGET_DEFAULT["rear_radar"]
         rcfg = RearRadarConfig.from_wcfg(wcfg)
         self.assertEqual(rcfg.max_detection_distance, wcfg["maximum_detection_distance"])
-        self.assertEqual(rcfg.caution_distance, wcfg["caution_distance_threshold"])
-        self.assertEqual(rcfg.critical_ttc, wcfg["critical_ttc_threshold"])
         self.assertEqual(rcfg.max_tracked_vehicles, wcfg["maximum_tracked_vehicles"])
         # Ensure new_rear_radar_profile does not alias DEFAULT_QUAD lists
         p1 = new_rear_radar_profile()
@@ -880,7 +860,7 @@ class TestRearRadarProfilesAndConfig(unittest.TestCase):
 
 
 class TestCockpitMotionCompensator(unittest.TestCase):
-    """Verify LMU Stabilise Horizon pitch/roll tracking, hill settling, and off-center quad rotation."""
+    """Verify LMU Stabilise Horizon pitch/roll tracking, hill settling, and off-center quad perspective."""
 
     def test_extract_pitch_roll_accuracy(self):
         pitch_in = math.radians(-4.5)
@@ -895,20 +875,18 @@ class TestCockpitMotionCompensator(unittest.TestCase):
             enabled=True,
             cockpit_vfov=50.0,
             horizon_pitch_gain=0.25,
-            horizon_roll_gain=0.25,
             horizon_filter_time=0.40,
             max_shift_px=35.0,
         )
         comp = CockpitMotionCompensator(cfg)
         # Initialize level at t=0
-        st0 = comp.update(IDENTITY_MAT3, (0.0, 0.0, 0.0), 1080.0, now_time=0.0)
+        st0 = comp.update(IDENTITY_MAT3, 1080.0, now_time=0.0)
         self.assertEqual(st0.dy_px, 0.0)
 
         # Sudden nose-down pitch (-3 deg) + roll (+2 deg) on braking/kerb -> dashboard drops (+dy)
         m_brake = make_orientation_matrix_ypr(0.0, math.radians(-3.0), math.radians(2.0))
-        st_brake = comp.update(m_brake, (0.0, 0.0, 20.0), 1080.0, now_time=0.02)
+        st_brake = comp.update(m_brake, 1080.0, now_time=0.02)
         self.assertGreater(st_brake.dy_px, 2.0)
-        self.assertLess(st_brake.roll_deg, -0.2)
 
         # Hold sustained +8 deg uphill slope for several seconds -> high-pass delta decays back near 0
         m_hill = make_orientation_matrix_ypr(0.0, math.radians(8.0), 0.0)
@@ -916,7 +894,7 @@ class TestCockpitMotionCompensator(unittest.TestCase):
         st_hill = st_brake
         for _ in range(150):
             t += 0.02
-            st_hill = comp.update(m_hill, (0.0, 0.0, 0.0), 1080.0, now_time=t)
+            st_hill = comp.update(m_hill, 1080.0, now_time=t)
         self.assertLess(abs(st_hill.dy_px), 0.5)
 
     def test_default_motion_model_matches_screenshot_fit(self):
@@ -924,7 +902,6 @@ class TestCockpitMotionCompensator(unittest.TestCase):
         cfg = MotionCompensationConfig.from_wcfg(WIDGET_DEFAULT["rear_radar"])
         self.assertAlmostEqual(cfg.cockpit_vfov, 32.3)
         self.assertAlmostEqual(cfg.horizon_pitch_gain, 0.8)
-        self.assertAlmostEqual(cfg.horizon_roll_gain, 0.0)
         self.assertAlmostEqual(cfg.horizon_filter_time, 0.20)
         self.assertAlmostEqual(cfg.max_shift_px, 90.0)
 
@@ -938,12 +915,12 @@ class TestCockpitMotionCompensator(unittest.TestCase):
             # Nose pitches down at 6 deg/s on a 1440p screen while the car sits on constant camber
             comp = CockpitMotionCompensator(config)
             roll = math.radians(roll_deg)
-            comp.update(make_orientation_matrix_ypr(0.0, 0.0, roll), (0.0, 0.0, 0.0), 1440.0, now_time=0.0)
+            comp.update(make_orientation_matrix_ypr(0.0, 0.0, roll), 1440.0, now_time=0.0)
             state = MotionCompensationState()
             for i in range(1, 91):
                 t = i / 60.0
                 ori = make_orientation_matrix_ypr(0.0, math.radians(-6.0 * t), roll)
-                state = comp.update(ori, (0.0, 0.0, 0.0), 1440.0, now_time=t)
+                state = comp.update(ori, 1440.0, now_time=t)
             return state
 
         focal = 720.0 / math.tan(math.radians(32.3 / 2.0))
@@ -951,14 +928,12 @@ class TestCockpitMotionCompensator(unittest.TestCase):
         # Steady lag = rate * filter time = 1.2 deg -> ~41.7 px down at 0.8 * 2486 px/rad
         self.assertTrue(39.0 < flat.dy_px < 43.0, flat.dy_px)
         self.assertAlmostEqual(flat.dx_px, 0.0, places=6)
-        self.assertEqual(flat.roll_deg, 0.0)
 
         # Cambered slow corner with a dip (La Source, Corkscrew): the same lag also moves the dash sideways
         camber = crest(cfg, 5.0)
         self.assertAlmostEqual(camber.dx_px, camber.dy_px * math.sin(math.radians(5.0)), places=6)
         self.assertGreater(camber.dx_px, 3.0)
         self.assertLess(crest(cfg, -5.0).dx_px, -3.0)
-        self.assertEqual(camber.roll_deg, 0.0)
 
         # Perspective: an off-centre monitor (929 px right, 535 px below centre) moves ~8% of dy sideways
         self.assertAlmostEqual(flat.persp_xy, flat.dy_px / (focal * focal), places=9)
@@ -983,113 +958,10 @@ class TestCockpitMotionCompensator(unittest.TestCase):
 
         # A spin/crash is still bounded by the shift limit
         comp = CockpitMotionCompensator(cfg)
-        comp.update(IDENTITY_MAT3, (0.0, 0.0, 0.0), 1440.0, now_time=0.0)
-        st_crash = comp.update(make_orientation_matrix_ypr(0.0, math.radians(-30.0), 0.0), (0.0, 0.0, 0.0), 1440.0, now_time=0.02)
+        comp.update(IDENTITY_MAT3, 1440.0, now_time=0.0)
+        st_crash = comp.update(make_orientation_matrix_ypr(0.0, math.radians(-30.0), 0.0), 1440.0, now_time=0.02)
         self.assertAlmostEqual(st_crash.dy_px, 90.0)
         self.assertLessEqual(abs(st_crash.persp_xy), 90.0 / (focal * focal) + 1e-12)
-
-    def test_apply_motion_rotates_off_center_monitor_around_screen_center(self):
-        # Right-side cockpit monitor offset to the right of screen center (960, 540)
-        quad = [(1200.0, 680.0), (1560.0, 680.0), (1560.0, 880.0), (1200.0, 880.0)]
-        motion = MotionCompensationState(dx_px=0.0, dy_px=5.0, roll_deg=2.0, zoom_scale=1.0)
-        moved = apply_motion_to_quad(quad, motion, screen_center=(960.0, 540.0))
-        # Positive clockwise roll moves a right-side screen DOWN (+y) in addition to +5px dy
-        self.assertGreater(moved[0][1], quad[0][1] + 5.0)
-        self.assertGreater(moved[1][1], moved[0][1])  # right edge dropped further than left edge
-
-
-class TestRearRadarRecorderAndAnalyzer(unittest.TestCase):
-    """Verify async .jsonl.gz recording, MARK metadata, offline replay, and ground-truth scoring."""
-
-    def test_record_load_replay_and_ground_truth_pass_analysis(self):
-        wcfg = dict(WIDGET_DEFAULT["rear_radar"])
-        wcfg["velocity_smoothing_time"] = 0.0
-        wcfg["overtake_confirm_time"] = 0.05
-        profile = new_rear_radar_profile(screen_name="DP-1")
-        rcfg = RearRadarConfig.from_wcfg(wcfg)
-        cam = RearCameraParams.from_profile(profile, mirror_horizontal=True)
-        tracker = RearRadarTracker(rcfg)
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            rec = RearRadarSessionRecorder(tmpdir)
-            session_dir = rec.start(
-                track_name="Spa-Francorchamps",
-                car_model="Porsche 911 GT3 R LMGT3",
-                api_name="Le Mans Ultimate",
-                profile=profile,
-                wcfg=wcfg,
-                screen_geom=(0, 0, 1920, 1080),
-            )
-
-            # Simulate a 3.2s overtake where a Hypercar closes at +15 m/s from 32m behind
-            # and pulls 2.2m to the player's LEFT to complete a clean pass.
-            dt = 0.05
-            for step in range(65):
-                t = step * dt
-                plr_z = -50.0 * t
-                opp_z = 32.0 - 65.0 * t  # relative z_rear = 32 - 15*t (crosses 0 at t=2.13s)
-                # Pulls left (+X) starting at t=0.4s
-                opp_x = min(2.2, max(0.0, (t - 0.4) * 1.8))
-                vx_left = 1.8 if 0.4 <= t <= 1.62 else 0.0
-
-                plr = _make_vehicle(
-                    slot_id=0, is_player=True, veh_class="GT3",
-                    pos=(0.0, 0.0, plr_z), local_vel=(0.0, 0.0, -50.0), t=t,
-                )
-                opp = _make_vehicle(
-                    slot_id=7, driver="HyperPass", veh_class="Hypercar",
-                    pos=(opp_x, 0.0, opp_z), local_vel=(vx_left, 0.0, -65.0),
-                    est_laptime=100.0, t=t,
-                )
-                out = tracker.update(plr, [opp], cam, now_time=t)
-                frame_dict = serialize_frame_record(
-                    seq=step + 1,
-                    mono_t=t,
-                    sim_t=t,
-                    track_length=7004.0,
-                    player=plr,
-                    opponents=[opp],
-                    frame=out,
-                    motion=MotionCompensationState(),
-                    inputs=(1.0, 0.0, 0.0),
-                )
-                rec.enqueue_frame(frame_dict)
-                if step == 20:
-                    rec.enqueue_mark(
-                        mark_id=1,
-                        burst_index=0,
-                        seq=step + 1,
-                        mono_t=t,
-                        sim_t=t,
-                        crop_rect=(1150, 660, 540, 320),
-                        quad_in_crop=[(40.0, 40.0), (500.0, 40.0), (500.0, 280.0), (40.0, 280.0)],
-                        qimage=None,
-                        note="test_mark",
-                    )
-
-            rec.stop()
-            self.assertTrue(os.path.exists(os.path.join(session_dir, "telemetry.jsonl.gz")))
-
-            header, frames, marks = load_rear_radar_log(session_dir)
-            self.assertEqual(header["track_name"], "Spa-Francorchamps")
-            self.assertEqual(len(frames), 65)
-            self.assertEqual(len(marks), 1)
-            self.assertEqual(marks[0]["seq"], 21)
-
-            # Analyze recorded session: must detect 1 true pass on LEFT with TRUE_POS arrow & blind spot
-            report = analyze_session(header, frames, marks)
-            self.assertEqual(len(report.actual_passes), 1)
-            self.assertEqual(report.actual_passes[0].pass_side, OVERTAKE_LEFT)
-            self.assertTrue(report.actual_passes[0].arrow_correct_side)
-            self.assertTrue(report.actual_passes[0].blind_spot_triggered)
-            self.assertGreater(report.actual_passes[0].arrow_lead_s, 0.5)
-            self.assertTrue(any(ep.verdict == "TRUE_POS" for ep in report.arrow_episodes))
-
-            # Offline A/B replay reproduces the exact same pass detection & arrow outcome
-            replayed = replay_frames(header, frames, radar_cfg=rcfg, camera=cam)
-            rep_report = analyze_session(header, replayed, marks)
-            self.assertEqual(len(rep_report.actual_passes), 1)
-            self.assertEqual(len(rep_report.arrow_episodes), len(report.arrow_episodes))
 
 
 if __name__ == "__main__":
