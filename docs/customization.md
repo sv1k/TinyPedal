@@ -295,14 +295,29 @@ Data recording is handled by [Sectors Module](#sectors-module).
 [**`Back to Top`**](#)
 
 
+## Checkpoints
+`TinyPedal Checkpoints` data is stored as `TPCP` format (.tpcp extension) under `TinyPedal\checkpoints` folder (default). Checkpoints can be created or edited with [Checkpoint Editor](#checkpoint-editor) from `Tools` menu in main window.
+
+Checkpoints data is a `CSV` file (same format as track notes) with `distance` column, which defines track position (in meters) of each checkpoint, and `checkpoint` column, which defines an optional checkpoint name (such as corner or section name) for comment or display in [Checkpoint Widget](#checkpoint).
+
+To allow `auto checkpoints loading` function to work, checkpoints file name must match same track map file name.
+
+Checkpoints that set at start or finish line will be ignored (`0` distance or maximum track length or beyond). The track's finish line is always used as final checkpoint.
+
+If a track has no checkpoints file, `default_checkpoint_splits` option from [Sectors Module](#sectors-module) will be used instead.
+
+[**`Back to Top`**](#)
+
+
 ## Track map
 Track map is stored as `SVG` vector image format (.svg extension) under `TinyPedal\trackmap` folder (default). Track map can be viewed with [Track Map Viewer](#track-map-viewer) from `Tools` menu in main window.
 
 Data recording is handled by [Mapping Module](#mapping-module).
 
-The SVG vector map data contains two coordinate paths:
-* First is global x,y position path, used for drawing track map.
-* Second is corresponding track distance and elevation path, used for drawing elevation plot.
+The SVG vector map data contains multiple datasets:
+* map, is the global x,y position path, used for drawing track map.
+* dist, is the corresponding track distance and elevation path, used for drawing elevation plot.
+* corner, is the corner distance and alignment, used for drawing corner number.
 
 Each sector position index is also stored in SVG file for finding sector coordinates.
 
@@ -848,6 +863,7 @@ To share user path across multiple copies of TinyPedal, user must set path to pl
         trackmap/
         pacenotes/
         tracknotes/
+        checkpoints/
         carsetups/
 
 * On Linux, all user paths are set outside TinyPedal root folder as absolute paths:
@@ -856,6 +872,7 @@ To share user path across multiple copies of TinyPedal, user must set path to pl
         home/username/.config/TinyPedal/settings/
         home/username/.config/TinyPedal/pacenotes/
         home/username/.config/TinyPedal/tracknotes/
+        home/username/.config/TinyPedal/checkpoints/
         home/username/.local/share/TinyPedal/deltabest/
         home/username/.local/share/TinyPedal/trackmap/
         home/username/.local/share/TinyPedal/carsetups/
@@ -1073,6 +1090,9 @@ Enable or disable pace notes playback.
 
     cycle_deltabest_source
 Cycle deltabest source for displaying in [Deltabest](#deltabest) Widget.
+
+    cycle_checkpoint_reference_lap
+Cycle checkpoint reference lap for displaying in [Checkpoint Widget](#checkpoint).
 
     restart_application
 Restart TinyPedal.
@@ -1490,7 +1510,7 @@ To restore all heatmap settings back to default, just delete `heatmap.json` pres
 ## Track map viewer
 **Track map viewer can be accessed from `Tools` menu in main window.**
 
-To load a track map, click `Load Map` button. Map file name will be displayed alongside if file is successfully loaded. Note, only track map files (.svg extension) that generated from TinyPedal [Mapping Module](#mapping-module) are supported.
+To load a track map, click `Load Map` button, and select either `From Session` or `From File`. Map file name will be displayed alongside if map file is successfully loaded. Note, only track map files (.svg extension) that generated from TinyPedal [Mapping Module](#mapping-module) are supported.
 
 To customize map display, click `Config` button. Note, some display options may require reload track map file to be updated.
 
@@ -1545,7 +1565,7 @@ Note, by default the editor starts in `Pace Notes` edit mode as displayed in sta
 **Important notes:** The editor does not provide `undo` function, it is recommended to save file before doing heavy modification.
 
 The editor consists of two panel views:
-* Left panel is the `Track Map Viewer`, which can be used to visualize track map and providing analytic info for assisting notes creation. See [Track Map Viewer](#track-map-viewer) section for details.
+* Left panel is the `Track Map Viewer`, which can be used to visualize track map and providing analytic info for editing. See [Track Map Viewer](#track-map-viewer) section for details.
 
 * Right panel is the track and pace notes editor, which allows to create, open, and save track or pace notes file.
 
@@ -1579,9 +1599,9 @@ To edit metadata info, click `Info`. Metadata info provides optional info to not
 
 To set `distance` (position) value, first select one cell from `distance` column, then click `Set Pos` and click either `From Map` or `From Telemetry`. Note, `From Map` retrieves `distance` data from track map that opened in `Track Map Viewer`; `From Telemetry` retrieves `distance` data from current on-track vehicle position.
 
-To add a note line, click `Add`, which adds a new note line at the end of notes table.
+To add a note line, click `Add` and select `Empty`, which adds a new note line at the end of notes table. Select `From Map` to add a new note line at selected position from `Track Map Viewer`, or `From Telemetry` to add a new note line at current on-track vehicle position.
 
-To insert a note line, first select a note line from notes table, then click `Insert` to insert a new note line `above` selected note line. To insert below selected note line, right-click on selected note line and click `Insert Row Below` from context menu.
+To insert a note line above or below selected note line, right-click on selected note line and click `Insert Row Above` or `Insert Row Below` from context menu.
 
 To sort notes table, click `Sort`.
 
@@ -1596,6 +1616,65 @@ To highlight a `distance` value on `Track Map Viewer`, right-click on a note lin
 To add tag to specific notes, select one or more notes, right-click and click `Add Tag`, then select a tag name.
 
 To remove all tags from specific notes, select one or more notes, right-click and select `Clear Tag`.
+
+[**`Back to Top`**](#)
+
+
+## Checkpoint editor
+**Checkpoint editor allows to create and edit checkpoints, which can be accessed from `Tools` menu in main window.**
+
+**Important notes:** The editor does not provide `undo` function.
+
+Checkpoint editor is similar to [Track Notes Editor](#track-notes-editor), but only edits [Checkpoints](#checkpoints) files, which is used by [Checkpoint Widget](#checkpoint).
+
+The table view consists of multiple columns:
+* `distance` column defines track position (in meters) of a checkpoint.
+
+* `checkpoint` column defines optional checkpoint name, such as corner or section name.
+
+To create or open checkpoints, click `File` and select `New Checkpoints` or `Open Checkpoints`. `New Checkpoints` starts from current checkpoints of current session track if available, such as default split checkpoints. Checkpoints are saved under `checkpoints` user folder (.tpcp extension). If saved file name matches current session track name, checkpoints are applied immediately to [Checkpoint Widget](#checkpoint).
+
+Note, start or finish line is always counted as the final checkpoint. Checkpoint that added at start or finish line will be ignored.
+
+[**`Back to Top`**](#)
+
+
+## Track corner editor
+**Track corner editor allows to edit track corner number for track map, which can be accessed from `Tools` menu in main window.**
+
+**Important notes:** The editor does not provide `undo` function.
+
+Track corner editor is similar to [Track Notes Editor](#track-notes-editor), but only edits track corner number in [Track Map](#track-map) files.
+
+The editor consists of two panel views:
+* Left panel is the `Track Map Viewer`, which can be used to visualize track map and providing analytic info for editing. See [Track Map Viewer](#track-map-viewer) section for details.
+
+* Right panel is the track corner editor, which allows to add, remove, save corners from map file.
+
+The table view consists of multiple columns:
+* `distance` column defines track position (in meters) of a corner.
+
+* `alignment` column defines corner number display alignment, either `Left` or `Right` side of map path (forward direction).
+
+Note, corner number can only be modified and saved to existing track map file.
+
+To load a track map, click `Load Map` button, and select either `From Session` or `From File`. Map file name will be displayed alongside if map file is successfully loaded. Note, only track map files (.svg extension) that generated from TinyPedal [Mapping Module](#mapping-module) are supported.
+
+To save track corners to map file, click `Save`.
+
+To set `distance` (position) value, first select one cell from `distance` column, then click `Set Pos` and click either `From Map` or `From Telemetry`. Note, `From Map` retrieves `distance` data from track map that opened in `Track Map Viewer`; `From Telemetry` retrieves `distance` data from current on-track vehicle position.
+
+To add a corner line, click `Add`, which adds a new corner line at the end of corner table.
+
+To insert a corner line above or below selected corner line, right-click on selected corner line and click `Insert Row Above` or `Insert Row Below` from context menu.
+
+To sort corner table, click `Sort`.
+
+To delete corner, first select one or multiple corner lines from corner table, then click `Delete`.
+
+To batch offset `distance` (position) values, first select one or multiple corner lines from `distance` column, then click `Offset` button. Click `Scale Mode` check box to scale distance values. Note, offset option will be reset to `0` each time after applying. Last applied offset value is displayed on top of dialog.
+
+To highlight a `distance` value on `Track Map Viewer`, right-click on a corner line and click `Highlight on Map`.
 
 [**`Back to Top`**](#)
 
@@ -1769,10 +1848,13 @@ Enable notes module.
 
 
 ## Sectors module
-**This module provides sectors timing data.**
+**This module provides sectors timing and checkpoints data.**
 
     module_sectors
 Enable sectors module.
+
+    default_checkpoint_splits
+Set number of evenly split default checkpoints for tracks without [Checkpoints](#checkpoints) file. Default is `9` splits, which equals `10` timing sectors (counting finish line). Set to `0` to disable default checkpoints.
 
 [**`Back to Top`**](#)
 
@@ -2109,6 +2191,43 @@ Set warning threshold for estimated brake lifespan in minutes. Default is `5` la
 [**`Back to Top`**](#)
 
 
+## Checkpoint
+**This widget displays custom sector timing against reference laps when passing each checkpoint.**
+
+Checkpoints can be created with [Checkpoint Editor](#checkpoint-editor). Note, [Delta Module](#delta-module) and [Sectors Module](#sectors-module) must be enabled for this widget to work.
+
+Note, start or finish line is always counted as the final checkpoint.
+
+    layout
+2 layouts are available: `0` = vertical layout, `1` = horizontal layout.
+
+    checkpoint_reference_lap
+Set reference lap source for calculating sector time between each checkpoint. Available values are: `Best` = all time best lap, `Session` = session best lap, `Stint` = stint best lap, `Last` = last lap. Default is `Best`. Reference lap can also be cycled with `cycle_checkpoint_reference_lap` [Global Hotkey](#hotkey).
+
+    sector_index_prefix
+Set prefix text for sector index between each checkpoint.
+
+    show_sector_progress_bar
+Show visualized distance progress into current sector.
+
+    show_current_sector
+Show current sector delta and timing readings.
+
+    show_last_sector
+Show last sector delta and timing readings.
+
+    show_sector_index
+Show current or last sector index between checkpoints.
+
+    show_target_time
+Show current or last sector's target time calculated from reference lap.
+
+    show_sector_time
+Show current or last sector time.
+
+[**`Back to Top`**](#)
+
+
 ## Class fields
 **This widget displays number of active, inactive, and total vehicles for each vehicle class in a session.**
 
@@ -2267,7 +2386,7 @@ Set low integrity threshold for displaying warning indication.
 Swap time gain and loss color between font and background color.
 
     deltabest_source
-Set lap time source for deltabest display. Available values are: `Best` = all time best lap time, `Session` = session best lap time, `Stint` = stint best lap time, `Last` = last lap time. This option can be changed on fly via [global hotkey](#hotkey).
+Set lap time source for deltabest display. Available values are: `Best` = all time best lap time, `Session` = session best lap time, `Stint` = stint best lap time, `Last` = last lap time. This option can be changed on fly via [Global Hotkey](#hotkey).
 
     show_delta_bar
 Show visualized delta bar.
@@ -4604,6 +4723,18 @@ Show start line mark.
 
     show_sector_line
 Show sector line mark.
+
+    show_checkpoint_line
+Show checkpoint line mark at each checkpoint position of current track, see [Checkpoints](#checkpoints). Note, [Sectors Module](#sectors-module) must be enabled for loading checkpoints.
+
+    show_corner_number
+Show track corner number. Corner number can be edited via [Track Corner Editor](#track-corner-editor).
+
+    corner_number_padding
+Set corner number background circle padding (which affects its size).
+
+    corner_number_offset
+Set corner number display offset from map path.
 
     show_proximity_circle
 Show proximity circle around player's position, which helps to quickly spot player and nearby opponents on map.

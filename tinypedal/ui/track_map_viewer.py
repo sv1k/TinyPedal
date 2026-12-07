@@ -20,10 +20,12 @@
 Track map viewer
 """
 
+from __future__ import annotations
+
 import os
 
 from PySide2.QtCore import QPoint, QPointF, QRect, Qt
-from PySide2.QtGui import QPainter, QPainterPath, QPen
+from PySide2.QtGui import QFont, QPainter, QPainterPath, QPen
 from PySide2.QtWidgets import (
     QAbstractSpinBox,
     QDoubleSpinBox,
@@ -40,12 +42,30 @@ from PySide2.QtWidgets import (
     QWidget,
 )
 
+from .. import api, cfg, state
 from .. import calculation as calc
-from .. import cfg, state
 from ..constant import CONFIG, FILE
-from ..userfile.track_map import load_track_map_file
+from ..module_info import MapCoords
+from ..userfile.track_map import load_track_map_file, save_track_map_file
 from ._common import BaseDialog, CompactButton, UIScaler
 from .config import UserConfig
+
+
+class MapPath:
+    """Map path (QPainterPath)"""
+
+    __slots__ = (
+        "main",
+        "sector1",
+        "sector2",
+        "sfinish",
+    )
+
+    def __init__(self):
+        self.main = None
+        self.sfinish = None
+        self.sector1 = None
+        self.sector2 = None
 
 
 class TrackMapViewer(BaseDialog):
@@ -101,6 +121,13 @@ class MapView(QWidget):
         super().__init__(parent)
         self.ecfg = cfg.user.config["track_map_viewer"]
 
+        # Font
+        font_corner = self.font()
+        font_corner.setHintingPreference(QFont.PreferNoHinting)
+        font_corner.setWeight(QFont.Bold)
+        font_corner.setItalic(True)
+        self.font_corner = font_corner
+
         # Style
         self.load_config(False)
         self.pen = QPen()
@@ -108,20 +135,14 @@ class MapView(QWidget):
         self.rect_info = QRect(0, 0, 1, 1)
 
         # Map data
-        self.raw_coords = None
-        self.raw_dists = None
+        self.map_data = MapCoords()
+        self.map_path = MapPath()
 
-        self.map_path = None
-        self.sfinish_path = None
-        self.sector1_path = None
-        self.sector2_path = None
-
+        self.map_filepath = ""
         self.map_filename = ""
         self.map_length = 0
         self.map_scale = 1
         self.map_seek_dist = 0
-        self.map_seek_index = 0
-        self.map_nodes = 0
         self.curve_nodes = 10
         self.center_x = 0
         self.center_y = 0
@@ -166,6 +187,7 @@ class MapView(QWidget):
 
     def load_config(self, is_reload: bool = True):
         """Load config"""
+        self.font_corner.setPixelSize(max(self.ecfg["corner_number_font_size"], 1))
         self.distance_circle_radius = [
             self.ecfg[f"distance_circle_{idx}_radius"] for idx in range(10)
         ]
@@ -242,8 +264,16 @@ class MapView(QWidget):
 
     def set_button_layout(self):
         """Set button layout"""
-        button_load = CompactButton("Load Map")
-        button_load.clicked.connect(self.open_trackmap)
+        load_menu = QMenu(self)
+
+        load_fromsession = load_menu.addAction("From Session")
+        load_fromsession.triggered.connect(self.open_trackmap_from_session)
+
+        load_fromfile = load_menu.addAction("From File")
+        load_fromfile.triggered.connect(self.open_trackmap_from_file)
+
+        button_load = CompactButton("Load Map", has_menu=True)
+        button_load.setMenu(load_menu)
 
         button_config = CompactButton("Config")
         button_config.clicked.connect(self.open_config_dialog)
@@ -299,32 +329,45 @@ class MapView(QWidget):
         self.view_offset_x = 0
         self.view_offset_y = 0
 
+    def reset_map_zoom(self):
+        """Reset map zoom"""
+        self.spinbox_map_scale.setValue(1)
+
     def update_highlighted_coords(self):
         """Update highlighted coordinates"""
-        if not self.raw_coords:
+        raw_coords = self.map_data.coords
+        raw_dists = self.map_data.dists
+        if not raw_coords:
             return
         pos_dist = self.spinbox_pos_dist.value()
         index = calc.binary_search_higher_column(
-            self.raw_dists, pos_dist, 0, self.map_nodes - 1)
-        self.highlighted_coords = self.raw_coords[index]
+            raw_dists, pos_dist, 0, len(raw_coords) - 1)
+        self.highlighted_coords = raw_coords[index]
         self.reset_map_view()
         self.update()
 
-    def update_marked_coords(self, temp_dists: set):
+    def update_marked_coords(self, temp_dists: set, temp_corners: tuple | None = None):
         """Update marked coordinates"""
-        if not temp_dists or not self.raw_coords:
-            return
-        if temp_dists == self.marked_dists:
-            return
-        end_node = self.map_nodes - 1
-        self.marked_coords.clear()
-        for pos_dist in temp_dists:
-            if 0 <= pos_dist <= self.map_length:
-                index = calc.binary_search_higher_column(
-                    self.raw_dists, pos_dist, 0, end_node)
-                self.marked_coords.append(QPointF(*self.raw_coords[index]))
-        self.marked_dists = temp_dists
-        self.update()
+        refresh = False
+        raw_coords = self.map_data.coords
+        raw_dists = self.map_data.dists
+        # Notes nodes
+        if raw_coords and temp_dists != self.marked_dists:
+            end_node = len(raw_coords) - 1
+            self.marked_coords.clear()
+            for pos_dist in temp_dists:
+                if 0 <= pos_dist <= self.map_length:
+                    index = calc.binary_search_higher_column(
+                        raw_dists, pos_dist, 0, end_node)
+                    self.marked_coords.append(QPointF(*raw_coords[index]))
+            self.marked_dists = temp_dists
+            refresh = True
+        # Corner nodes
+        if temp_corners is not None and self.map_data.corners != temp_corners:
+            self.map_data.corners = temp_corners
+            refresh = True
+        if refresh:
+            self.update()
 
     def set_context_menu(self):
         """Set context menu"""
@@ -340,6 +383,7 @@ class MapView(QWidget):
             "show_curve_info",
             "show_slope_info",
             None,
+            "show_corner_number",
             "show_center_mark",
             "show_distance_circle",
             "show_osculating_circle",
@@ -366,7 +410,7 @@ class MapView(QWidget):
                 self.reset_map_view()
                 self.update()
             elif action_text == "Reset Map Zoom":
-                self.spinbox_map_scale.setValue(1)
+                self.reset_map_zoom()
             else:
                 name = "show_" + action_text.replace(" ", "_").lower()
                 self.ecfg[name] = not self.ecfg[name]
@@ -386,8 +430,14 @@ class MapView(QWidget):
         )
         _dialog.open()
 
-    def open_trackmap(self):
-        """Open trackmap"""
+    def open_trackmap_from_session(self):
+        """Open trackmap from current session"""
+        filepath = cfg.path.track_map
+        filename = api.read.session.track_name()
+        self.load_trackmap(filepath=filepath, filename=filename)
+
+    def open_trackmap_from_file(self):
+        """Open trackmap from file"""
         filename_full = QFileDialog.getOpenFileName(self, dir=cfg.path.track_map, filter=FILE.FILTER_SVG)[0]
         if not filename_full:
             return
@@ -403,19 +453,20 @@ class MapView(QWidget):
             QMessageBox.warning(self, "Error", msg_text)
             return
 
-        self.raw_coords, self.raw_dists, sector_index = load_track_map_file(
+        map_data = load_track_map_file(
             filepath=filepath,
             filename=filename,
+            map_data=self.map_data,
         )
 
-        if len(self.raw_coords) > 9 and self.raw_dists and sector_index:
-            self.map_length = self.raw_dists[-1][0]
-            self.map_nodes = len(self.raw_coords)
+        if map_data.is_valid():
+            self.map_length = map_data.dists[-1][0]
+            self.map_filepath = filepath
             self.map_filename = filename
-            self.create_map_path(self.raw_coords, sector_index)
+            self.create_map_path(map_data.coords, map_data.sectors)
         else:
             self.map_length = 0
-            self.map_nodes = 0
+            self.map_filepath = ""
             self.map_filename = ""
             msg_text = (
                 "Unable to load track map file from<br>"
@@ -425,47 +476,72 @@ class MapView(QWidget):
             QMessageBox.warning(self, "Error", msg_text)
 
         self.reset_control()
+        self.reset_map_view()
+        self.reset_map_zoom()
         self.update()
         self.reloaded.emit(True)
 
-    def create_map_path(self, raw_coords, sectors_index):
+    def save_trackmap(self) -> bool:
+        """Save trackmap"""
+        filepath = self.map_filepath
+        filename = self.map_filename
+        if not (filepath and filename):
+            return False
+        temp_data = self.map_data
+        save_track_map_file(
+            filepath=filepath,
+            filename=filename,
+            view_box=calc.svg_view_box(temp_data.coords, 20),
+            raw_coords=temp_data.coords,
+            raw_dists=temp_data.dists,
+            raw_corners=temp_data.corners,
+            sector_index=temp_data.sectors,
+            decimals=4,
+        )
+        # Reload mapping module
+        from .. import mctrl
+        mctrl.reload("module_mapping")
+        return True
+
+    def create_map_path(self, raw_coords: tuple, sectors_index: tuple):
         """Create map path"""
-        map_path = QPainterPath()
+        main_path = QPainterPath()
         sfinish_path = QPainterPath()
         sector1_path = QPainterPath()
         sector1_path = QPainterPath()
 
         for index, coords in enumerate(raw_coords):
             if index == 0:
-                map_path.moveTo(*coords)
+                main_path.moveTo(*coords)
             else:
-                map_path.lineTo(*coords)
+                main_path.lineTo(*coords)
         # Close map loop if start & end distance less than 500 meters
         if calc.dist(raw_coords[0], raw_coords[-1]) < 500:
-            map_path.closeSubpath()
+            main_path.closeSubpath()
         # Create start/finish path
         sfinish_path = self.create_sector_path(
-            sfinish_path, self.ecfg["start_line_length"], 0, 1)
+            raw_coords, sfinish_path, self.ecfg["start_line_length"], 0)
         # Create sectors paths
         sector1_path = self.create_sector_path(
-            sector1_path, self.ecfg["sector_line_length"],
-            sectors_index[0], sectors_index[0] + 1)
+            raw_coords, sector1_path, self.ecfg["sector_line_length"],
+            sectors_index[0])
         sector1_path = self.create_sector_path(
-            sector1_path, self.ecfg["sector_line_length"],
-            sectors_index[1], sectors_index[1] + 1)
+            raw_coords, sector1_path, self.ecfg["sector_line_length"],
+            sectors_index[1])
 
-        self.map_path = map_path
-        self.sfinish_path = sfinish_path
-        self.sector1_path = sector1_path
-        self.sector2_path = sector1_path
+        self.map_path.main = main_path
+        self.map_path.sfinish = sfinish_path
+        self.map_path.sector1 = sector1_path
+        self.map_path.sector2 = sector1_path
 
-    def create_sector_path(self, sector_path, length, node_idx1, node_idx2):
+    def create_sector_path(
+        self, raw_coords: tuple, sector_path: QPainterPath, length: float, node_index: int):
         """Create sector line"""
         pos_x1, pos_y1, pos_x2, pos_y2 = calc.line_intersect_coords(
-            self.raw_coords[node_idx1],  # point a
-            self.raw_coords[node_idx2],  # point b
+            raw_coords[node_index],  # point a
+            raw_coords[node_index + 1],  # point b
             1.57079633,  # 90 degree rotation
-            length
+            length,
         )
         sector_path.moveTo(pos_x1, pos_y1)
         sector_path.lineTo(pos_x2, pos_y2)
@@ -499,16 +575,17 @@ class MapView(QWidget):
             background_color = self.ecfg["background_color_light"]
         painter.fillRect(0, 0, self.size().width(), self.size().height(), background_color)
 
-        if not self.raw_coords:
+        raw_coords = self.map_data.coords
+        raw_dists = self.map_data.dists
+        if not raw_coords:
             return
 
         # Locate position node index
-        self.map_seek_index = calc.binary_search_higher_column(
-            self.raw_dists, self.map_seek_dist, 0, self.map_nodes - 1)
+        map_seek_index = calc.binary_search_higher_column(raw_dists, self.map_seek_dist, 0, len(raw_coords) - 1)
 
         # Raw coordinates
-        pos_x, pos_y = self.raw_coords[self.map_seek_index]
-        pos_dist, pos_z = self.raw_dists[self.map_seek_index]
+        pos_x, pos_y = raw_coords[map_seek_index]
+        pos_dist, pos_z = raw_dists[map_seek_index]
 
         # Transform coordinates
         center_offset_x = self.center_x + self.view_offset_x - pos_x * self.map_scale
@@ -516,29 +593,25 @@ class MapView(QWidget):
 
         # Calculation
         curve_section = list(gen_section_path(
-            self.map_nodes, self.curve_nodes, self.map_seek_index, self.raw_coords))
+            self.curve_nodes, map_seek_index, raw_coords))
         mid_index = int(len(curve_section)/2)
+
         point_one = curve_section[0].x(), curve_section[0].y()
         point_sec = curve_section[1].x(), curve_section[1].y()
         point_mid = curve_section[mid_index].x(), curve_section[mid_index].y()
         point_end = curve_section[-1].x(), curve_section[-1].y()
-        arc_center_pos = calc.tri_coords_circle_center(*point_one, *point_mid, *point_end)
-        arc_radius = calc.dist(point_one, arc_center_pos)
-        arc_angle = calc.quad_coords_angle(
-            arc_center_pos, point_one, point_mid, point_end)
-        yaw_radians = calc.atan2(
-            point_sec[1] - point_one[1], point_sec[0] - point_one[0])
-        turn_direct = calc.turning_direction(
-            yaw_radians, *point_one, *point_end)
+        point_arc_center = calc.tri_coords_circle_center(*point_one, *point_mid, *point_end)
 
-        curve_length = calc_section_length(
-            self.map_length, self.map_nodes, self.curve_nodes,
-            self.map_seek_index, self.raw_dists)
+        arc_radius = calc.dist(point_one, point_arc_center)
+        arc_angle = calc.quad_coords_angle(point_arc_center, point_one, point_mid, point_end)
+        yaw_radians = calc.atan2(point_sec[1] - point_one[1], point_sec[0] - point_one[0])
+        turn_direct = calc.turning_direction(yaw_radians, *point_one, *point_end)
+
+        curve_length = calc_section_length(self.map_length, self.curve_nodes, map_seek_index, raw_dists)
         length_desc = calc.select_grade(self.length_grades, curve_length)
         curve_desc = curve_description(arc_radius, turn_direct, self.curve_grades)
 
-        slope_delta = calc_section_height_delta(
-            self.map_nodes, self.curve_nodes, self.map_seek_index, self.raw_dists)
+        slope_delta = calc_section_height_delta(self.curve_nodes, map_seek_index, raw_dists)
         slope_percent = calc.slope_percent(slope_delta, curve_length)
         slope_angle = calc.slope_angle(slope_delta, curve_length)
         slope_desc = calc.select_grade(self.slope_grades, abs(slope_percent))
@@ -548,11 +621,11 @@ class MapView(QWidget):
         painter.scale(self.map_scale, self.map_scale)
 
         # Draw map
-        self.draw_map_image(painter)
-        self.draw_osculating_circle(
-            painter, arc_center_pos, arc_radius, point_one, point_end)
+        self.draw_map_image(painter, self.map_path)
+        self.draw_osculating_circle(painter, arc_radius, point_arc_center, point_one, point_end)
         self.draw_curve(painter, curve_section)
         self.draw_marked_coords(painter)
+        self.draw_corner_number(painter, self.map_length)
 
         painter.resetTransform()
 
@@ -561,56 +634,55 @@ class MapView(QWidget):
 
         # Draw info
         self.update_info_rect(painter)
-        self.draw_map_info(painter)
-        self.draw_curve_info(
-            painter, curve_length, arc_radius, arc_angle, curve_desc, length_desc)
-        self.draw_slope_info(
-            painter, slope_percent, slope_angle, slope_delta, slope_desc)
-        self.draw_position_info(painter, pos_x, pos_y, pos_z, pos_dist)
+        self.draw_map_info(painter, len(raw_coords), self.map_length)
+        self.draw_curve_info(painter, curve_length, arc_radius, arc_angle, curve_desc, length_desc)
+        self.draw_slope_info(painter, slope_percent, slope_angle, slope_delta, slope_desc)
+        self.draw_position_info(painter, pos_x, pos_y, pos_z, pos_dist, map_seek_index)
 
-    def draw_map_image(self, painter):
+    def draw_map_image(self, painter: QPainter, map_path: MapPath):
         """Draw map image"""
         # Draw map outline
         if self.ecfg["map_outline_width"] > 0:
             self.pen.setWidth(self.ecfg["map_width"] + self.ecfg["map_outline_width"])
             self.pen.setColor(self.ecfg["map_outline_color"])
             painter.setPen(self.pen)
-            painter.drawPath(self.map_path)
+            painter.drawPath(map_path.main)
 
         # Draw map
         self.pen.setWidth(self.ecfg["map_width"])
         self.pen.setColor(self.ecfg["map_color"])
         painter.setPen(self.pen)
-        painter.drawPath(self.map_path)
+        painter.drawPath(map_path.main)
 
         # Draw start/finish line
         self.pen.setWidth(self.ecfg["start_line_width"])
         self.pen.setColor(self.ecfg["start_line_color"])
         painter.setPen(self.pen)
-        painter.drawPath(self.sfinish_path)
+        painter.drawPath(map_path.sfinish)
 
         # Draw sectors line
         self.pen.setWidth(self.ecfg["sector_line_width"])
         self.pen.setColor(self.ecfg["sector_line_color"])
         painter.setPen(self.pen)
-        painter.drawPath(self.sector1_path)
-        painter.drawPath(self.sector2_path)
+        painter.drawPath(map_path.sector1)
+        painter.drawPath(map_path.sector2)
 
     def draw_osculating_circle(
-        self, painter, arc_center_pos, arc_radius, point_one, point_end):
+        self, painter: QPainter, arc_radius: float, point_arc_center: tuple[float, float],
+        point_one: tuple[float, float], point_end: tuple[float, float]):
         """Draw osculating circle"""
         if self.ecfg["show_osculating_circle"]:
             self.pen.setWidth(self.ecfg["osculating_circle_width"])
             self.pen.setColor(self.ecfg["osculating_circle_color"])
             painter.setPen(self.pen)
-            painter.drawLine(*arc_center_pos, *point_one)  # radius line
-            painter.drawLine(*arc_center_pos, *point_end)  # radius line
+            painter.drawLine(*point_arc_center, *point_one)  # radius line
+            painter.drawLine(*point_arc_center, *point_end)  # radius line
             painter.drawEllipse(
-                arc_center_pos[0] - arc_radius,
-                arc_center_pos[1] - arc_radius,
+                point_arc_center[0] - arc_radius,
+                point_arc_center[1] - arc_radius,
                 arc_radius * 2, arc_radius * 2)
 
-    def draw_curve(self, painter, curve_section):
+    def draw_curve(self, painter: QPainter, curve_section: list[QPointF]):
         """Draw curve"""
         if self.ecfg["show_curve_section"]:
             self.pen.setWidth(self.ecfg["curve_section_width"])
@@ -618,7 +690,7 @@ class MapView(QWidget):
             painter.setPen(self.pen)
             painter.drawPolyline(curve_section)
 
-    def draw_marked_coords(self, painter):
+    def draw_marked_coords(self, painter: QPainter):
         """Draw marked coordinates"""
         if self.ecfg["show_marked_coordinates"] and self.marked_coords:
             self.pen.setWidth(self.ecfg["marked_coordinates_size"])
@@ -639,7 +711,7 @@ class MapView(QWidget):
                 highlighted_size * 2
             )
 
-    def draw_distance_circle(self, painter):
+    def draw_distance_circle(self, painter: QPainter):
         """Draw distance circle"""
         if self.ecfg["show_distance_circle"]:
             self.pen.setWidth(self.ecfg["distance_circle_width"])
@@ -657,7 +729,51 @@ class MapView(QWidget):
                         circle_radius * 2,
                     )
 
-    def draw_center_mark(self, painter, yaw_radians):
+    def draw_corner_number(self, painter: QPainter, map_length: float):
+        """Draw corner number"""
+        raw_corners = self.map_data.corners
+        if self.ecfg["show_corner_number"] and raw_corners:
+            raw_coords = self.map_data.coords
+            raw_dists = self.map_data.dists
+            if self.ecfg["show_dark_background"]:
+                font_color = self.ecfg["font_color_light"]
+            else:
+                font_color = self.ecfg["font_color_dark"]
+            self.pen.setColor(font_color)
+            painter.setFont(self.font_corner)
+            painter.setPen(self.pen)
+            end_node = len(raw_coords) - 1
+            font_size = self.font_corner.pixelSize()
+            text_width = font_size * 2
+            for corner_number, (pos_dist, align_left) in enumerate(raw_corners, 1):
+                if pos_dist >= map_length:
+                    continue
+                dist_index = calc.binary_search_higher_column(raw_dists, pos_dist, 0, end_node)
+                next_index = dist_index + 1
+                if next_index > end_node:
+                    next_index = 0
+                pos_x1, pos_y1, pos_x2, pos_y2 = calc.line_intersect_coords(
+                    raw_coords[dist_index],  # point a
+                    raw_coords[next_index],  # point b
+                    1.57079633,  # 90 degree rotation
+                    font_size,
+                )
+                if align_left:
+                    pos_x, pos_y = pos_x2, pos_y2
+                else:
+                    pos_x, pos_y = pos_x1, pos_y1
+                painter.drawText(
+                    pos_x - font_size,
+                    pos_y - font_size,
+                    text_width,
+                    text_width,
+                    Qt.AlignCenter,
+                    f"{corner_number}",
+                )
+            # Reset font
+            painter.setFont(self.font())
+
+    def draw_center_mark(self, painter: QPainter, yaw_radians: float):
         """Draw center mark"""
         if self.ecfg["show_center_mark"]:
             self.pen.setWidth(self.ecfg["center_mark_width"])
@@ -672,7 +788,7 @@ class MapView(QWidget):
             painter.drawLine(0, -center_mark_radius, 0, center_mark_radius)
             painter.resetTransform()
 
-    def update_info_rect(self, painter):
+    def update_info_rect(self, painter: QPainter):
         """Update info rect"""
         margin = self.ecfg["inner_margin"]
         self.rect_info.setRect(
@@ -686,16 +802,17 @@ class MapView(QWidget):
         self.pen.setColor(font_color)
         painter.setPen(self.pen)
 
-    def draw_map_info(self, painter):
+    def draw_map_info(self, painter: QPainter, total_nodes: int, map_length: float):
         """Draw map info"""
         if self.ecfg["show_map_info"]:
             painter.drawText(
                 self.rect_info, Qt.AlignRight,
-                f"{self.map_length:.3f}m ({self.map_nodes} nodes)"
+                f"{map_length:.3f}m ({total_nodes} nodes)"
             )
 
     def draw_curve_info(
-        self, painter, curve_length, arc_radius, arc_angle, curve_desc, length_desc):
+        self, painter: QPainter, curve_length: float, arc_radius: float, arc_angle: float,
+        curve_desc: str, length_desc: str):
         """Draw curve info"""
         if self.ecfg["show_curve_info"]:
             painter.drawText(
@@ -708,7 +825,9 @@ class MapView(QWidget):
                 )
             )
 
-    def draw_slope_info(self, painter, slope_percent, slope_angle, slope_delta, slope_desc):
+    def draw_slope_info(
+        self, painter: QPainter, slope_percent: float, slope_angle: float,
+        slope_delta: float, slope_desc: str):
         """Draw slope info"""
         if self.ecfg["show_slope_info"]:
             painter.drawText(
@@ -720,21 +839,23 @@ class MapView(QWidget):
                 )
             )
 
-    def draw_position_info(self, painter, pos_x, pos_y, pos_z, pos_dist):
+    def draw_position_info(
+        self, painter: QPainter, pos_x: float, pos_y: float, pos_z: float,
+        pos_dist: float, node_index: int):
         """Draw position info"""
         if self.ecfg["show_position_info"]:
             painter.drawText(
                 self.rect_info, Qt.AlignRight | Qt.AlignBottom,
                 (
-                    f"{pos_dist:.3f}m (node {self.map_seek_index + 1})\n"
+                    f"{pos_dist:.3f}m (node {node_index + 1})\n"
                     f"{pos_x:.3f}m, {pos_y:.3f}m, {pos_z:.3f}m"
                 )
             )
 
 
-def gen_section_path(
-    total_nodes: int, section_nodes: int, seek_index: int, raw_coords: tuple):
+def gen_section_path(section_nodes: int, seek_index: int, raw_coords: tuple):
     """Generate section path from selected nodes"""
+    total_nodes = len(raw_coords)
     max_nodes = int(min(section_nodes, total_nodes - 2))
     for index in range(max_nodes):
         index += seek_index
@@ -744,9 +865,9 @@ def gen_section_path(
 
 
 def calc_section_length(
-    map_length: float, total_nodes: int, section_nodes: int,
-    seek_index: int, raw_dists: tuple) -> float:
+    map_length: float, section_nodes: int, seek_index: int, raw_dists: tuple) -> float:
     """Calculate section length from selected nodes"""
+    total_nodes = len(raw_dists)
     max_nodes = int(min(section_nodes, total_nodes - 2))
     end_index = seek_index + max_nodes
     if end_index >= total_nodes:
@@ -759,8 +880,9 @@ def calc_section_length(
 
 
 def calc_section_height_delta(
-    total_nodes: int, section_nodes: int, seek_index: int, raw_dists: tuple) -> float:
+    section_nodes: int, seek_index: int, raw_dists: tuple) -> float:
     """Calculate section height delta from selected nodes"""
+    total_nodes = len(raw_dists)
     max_nodes = int(min(section_nodes, total_nodes - 2))
     end_index = seek_index + max_nodes
     if end_index >= total_nodes:

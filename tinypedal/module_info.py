@@ -73,22 +73,23 @@ class MapCoords:
     """Map coords data
 
     Attributes:
-        coords: x,y coordinates list.
-        dists: distance,elevation list.
+        coords: (x, y) coordinates list.
+        dists: (distance, elevation) list.
+        corners: (corner distance, align left) list, optional.
         sectors: sector node index reference list.
     """
 
     coords: tuple[tuple[float, float], ...] = ()
     dists: tuple[tuple[float, float], ...] = ()
+    corners: tuple[tuple[int, int], ...] = ()
     sectors: tuple[int, ...] = ()
 
     def is_valid(self) -> bool:
         """Is valid data"""
         return (
-            len(self.coords) >= 10
-            and len(self.dists) >= 10
+            len(self.coords) == len(self.dists) >= 10
             and len(self.sectors) == 2
-            and self.sectors[0] < self.sectors[1]
+            and 0 < self.sectors[0] < self.sectors[1] < len(self.coords) - 2
         )
 
     def clear(self):
@@ -548,10 +549,26 @@ class VehicleData:
 
 
 @slotclass
+class CheckpointInfo:
+    """Checkpoint output data
+
+    Attributes:
+        positions: sorted checkpoint positions (meters) of current track.
+        names: checkpoint names (same order as positions), empty if not set.
+    """
+
+    positions: tuple[float, ...] = ()
+    names: tuple[str, ...] = ()
+
+
+@slotclass
 class DeltaInfo:
     """Delta output data"""
 
     deltaBestData: tuple[tuple[float, ...], ...] = DATA.DELTA_DEFAULT
+    deltaSessionData: tuple[tuple[float, ...], ...] = DATA.DELTA_DEFAULT
+    deltaStintData: tuple[tuple[float, ...], ...] = DATA.DELTA_DEFAULT
+    deltaLastData: tuple[tuple[float, ...], ...] = DATA.DELTA_DEFAULT
     deltaBest: float = 0.0
     deltaLast: float = 0.0
     deltaSession: float = 0.0
@@ -657,6 +674,7 @@ class MappingInfo:
     coordinates: tuple[tuple[float, float], ...] = ()
     elevations: tuple[tuple[float, float], ...] = ()
     sectors: tuple[int, ...] = ()
+    corners: tuple[int, ...] = ()
     lastModified: float = 0.0
     # Track info
     speedTrapPosition: float = 0.0
@@ -865,6 +883,7 @@ class WheelsInfo:
 class ModuleInfo:
     """Modules output data"""
 
+    checkpoint: CheckpointInfo = df_wrap(CheckpointInfo)
     delta: DeltaInfo = df_wrap(DeltaInfo)
     energy: FuelInfo = df_wrap(FuelInfo)
     force: ForceInfo = df_wrap(ForceInfo)

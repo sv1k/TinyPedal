@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 
 from ..constant import DATA, FILE
+from ..module_info import MapCoords
 from ..validator import image_exists, invalid_save_name
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ logger = logging.getLogger(__name__)
 def string_pair_to_int(string: str) -> tuple[int, int]:
     """Convert string pair "x,y" to int list"""
     value = string.split(",")
-    return int(value[0]), int(value[1])
+    return int(float(value[0])), int(float(value[1]))
 
 
 def string_pair_to_float(string: str) -> tuple[float, float]:
@@ -49,15 +50,18 @@ def list_pair_to_string(data: tuple | list, decimals: int = -1) -> str:
     return f"{data[0]},{data[1]}"
 
 
-def points_to_coords(points: str) -> tuple[tuple[float, float], ...]:
+def points_to_coords(points: str, to_int: bool = False) -> tuple[tuple[float, float], ...]:
     """Convert svg points strings to raw coordinates
 
     Args:
         points: "x,y x,y ..." svg points strings.
+        to_int: convert to int instead of float.
 
     Returns:
         ((x,y), (x,y), ...) raw coordinates.
     """
+    if to_int:
+        return tuple(string_pair_to_int(xy) for xy in points.split(" "))
     return tuple(string_pair_to_float(xy) for xy in points.split(" "))
 
 
@@ -75,15 +79,21 @@ def coords_to_points(coords: tuple | list, decimals: int = -1) -> str:
 
 
 def load_track_map_file(
-    filepath: str, filename: str, extension: str = FILE.EXT_SVG
-) -> tuple[tuple, ...]:
+    filepath: str,
+    filename: str,
+    extension: str = FILE.EXT_SVG,
+    map_data: MapCoords | None = None,
+) -> MapCoords:
     """Load svg track map file (*.svg)"""
     full_filename = f"{filepath}{filename}{extension}"
+    if map_data is None:
+        map_data = MapCoords()
     try:
         track_title = None
         track_sector = None
         track_map = None
         track_dist = None
+        track_corner = None
         # Check existing file and size < 5MB
         if not image_exists(full_filename, extension, 5_120_000):
             raise ValueError
@@ -110,16 +120,29 @@ def load_track_map_file(
                     if temp_data:
                         track_dist = temp_data
                     continue
+                if not track_corner:
+                    temp_data = _read_data(line, '<polyline id="corner"', '"/>', 'points="')
+                    if temp_data:
+                        track_corner = temp_data
+                    continue
         # Convert to coordinates list
         raw_coords = points_to_coords(track_map)
         raw_dists = points_to_coords(track_dist)
         sector_index = string_pair_to_int(track_sector)
-        return raw_coords, raw_dists, sector_index
+        if track_corner:
+            raw_corners = points_to_coords(track_corner, to_int=True)
+        else:
+            raw_corners = ()
+        # Set map data
+        map_data.coords = raw_coords
+        map_data.dists = raw_dists
+        map_data.sectors = sector_index
+        map_data.corners = raw_corners
     except FileNotFoundError:
         logger.info("MISSING: track map (%s) data", extension)
     except (AttributeError, IndexError, ValueError, TypeError):
         logger.info("MISSING: invalid track map (%s) data", extension)
-    return (), (), ()
+    return map_data
 
 
 def save_track_map_file(
@@ -128,6 +151,7 @@ def save_track_map_file(
     view_box: str,
     raw_coords: tuple,
     raw_dists: tuple,
+    raw_corners: tuple,
     sector_index: tuple,
     decimals: int,
     extension: str = FILE.EXT_SVG,
@@ -138,6 +162,8 @@ def save_track_map_file(
     # Convert to svg coordinates
     map_coords = coords_to_points(raw_coords, decimals)
     map_dists = coords_to_points(raw_dists, decimals)
+    if raw_corners:
+        map_corners = coords_to_points(raw_corners, 0)
     # Save svg
     full_filename = f"{filepath}{filename}{extension}"
     with open(full_filename, "w", encoding="utf-8", newline=DATA.CRLF) as svgfile:
@@ -158,6 +184,10 @@ def save_track_map_file(
         # SVG distance elevation coordinates
         writer("\t<!-- Raw distance reference points -->\n")
         writer(f'\t<polyline id="dist" fill="none" stroke="none" stroke-width="0" points="{map_dists}"/>\n')
+        # SVG corner distance points (optional)
+        if raw_corners:
+            writer("\t<!-- Corner distance reference points -->\n")
+            writer(f'\t<polyline id="corner" fill="none" stroke="none" stroke-width="0" points="{map_corners}"/>\n')
         # SVG end tag
         writer("</svg>\n")
         logger.info("USERDATA: %s%s saved", filename, extension)

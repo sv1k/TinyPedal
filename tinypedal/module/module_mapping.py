@@ -206,14 +206,16 @@ def record_track_map(output: MappingInfo, filepath: str, min_node_distance: floa
                 continue
 
             # Load map file
-            temp_data.coords, temp_data.dists, temp_data.sectors = load_track_map_file(
+            temp_data = load_track_map_file(
                 filepath=filepath,
                 filename=filename,
+                map_data=temp_data,
             )
             if temp_data.is_valid():
                 output.coordinates = temp_data.coords
                 output.elevations = temp_data.dists
                 output.sectors = temp_data.sectors
+                output.corners = temp_data.corners
                 output.lastModified = last_modified
                 map_exist = True
                 #logger.info("map exist")
@@ -267,6 +269,7 @@ def record_track_map(output: MappingInfo, filepath: str, min_node_distance: floa
                     view_box=calc.svg_view_box(temp_data.coords, 20),
                     raw_coords=temp_data.coords,
                     raw_dists=temp_data.dists,
+                    raw_corners=temp_data.corners,
                     sector_index=temp_data.sectors,
                     decimals=4,
                 )

@@ -48,12 +48,14 @@ from ..constant import DATA
 from ..userfile.track_notes import (
     COLUMN_DISTANCE,
     COLUMN_TAGS,
+    NOTESTYPE_CHECKPOINT,
     NOTESTYPE_PACE,
     NOTESTYPE_TRACK,
     TAG_PITNOTES,
     create_notes_metadata,
     load_notes_file,
     save_notes_file,
+    set_notes_extension,
     set_notes_filter,
     set_notes_header,
     set_notes_header_by_filter,
@@ -77,20 +79,27 @@ def set_file_path(notes_type: str, filename: str = "") -> str:
     """Set file path"""
     if notes_type == NOTESTYPE_PACE:
         filepath = cfg.path.pace_notes
+    elif notes_type == NOTESTYPE_CHECKPOINT:
+        filepath = cfg.path.checkpoints
     else:
         filepath = cfg.path.track_notes
     return f"{filepath}{filename}"
 
 
 class TrackNotesEditor(BaseEditor):
-    """Track & pace notes editor"""
+    """Track & pace notes editor, or checkpoints editor
 
-    def __init__(self, parent):
+    Args:
+        title: editor window title.
+        notes_type: set notes type override.
+    """
+
+    def __init__(self, parent, title: str, notes_type: str = ""):
         super().__init__(parent)
-        self.set_utility_title("Track Notes Editor")
+        self.set_utility_title(title)
 
         self.decimals = 2
-        self.notes_type = None
+        self.notes_type = notes_type
         self.notes_header = None
         self.notes_metadata = create_notes_metadata()
         self._verify_enabled = True
@@ -110,7 +119,10 @@ class TrackNotesEditor(BaseEditor):
         #splitter.setStretchFactor(0,1)
 
         # Init setting & table
-        self.create_pacenotes()
+        if self.notes_type == NOTESTYPE_CHECKPOINT:
+            self.create_checkpoints()
+        else:
+            self.create_pacenotes()
 
         # Set layout
         layout_main = QVBoxLayout()
@@ -156,7 +168,6 @@ class TrackNotesEditor(BaseEditor):
         self.table_notes.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
         self.table_notes.cellChanged.connect(self.verify_input)
 
-        self.table_context_menu = self.set_context_menu()
         self.table_notes.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table_notes.customContextMenuRequested.connect(self.open_context_menu)
 
@@ -167,19 +178,39 @@ class TrackNotesEditor(BaseEditor):
         # File menu
         file_menu = QMenu(self)
 
-        create_pacenotes = file_menu.addAction("New Pace Notes")
-        create_pacenotes.triggered.connect(self.create_pacenotes)
+        if self.notes_type == NOTESTYPE_CHECKPOINT:
+            load_checkpoints = file_menu.addAction("Load Checkpoints From Session")
+            load_checkpoints.triggered.connect(self.load_checkpoints_session)
 
-        create_tracknotes = file_menu.addAction("New Track Notes")
-        create_tracknotes.triggered.connect(self.create_tracknotes)
+            file_menu.addSeparator()
 
-        file_menu.addSeparator()
+            create_checkpoints = file_menu.addAction("New Checkpoints")
+            create_checkpoints.triggered.connect(self.create_checkpoints)
 
-        open_pacenotes = file_menu.addAction("Open Pace Notes")
-        open_pacenotes.triggered.connect(self.load_pacenotes_file)
+            open_checkpoints = file_menu.addAction("Open Checkpoints")
+            open_checkpoints.triggered.connect(self.load_checkpoints_file)
+        else:
+            load_pacenotes = file_menu.addAction("Load Pace Notes From Session")
+            load_pacenotes.triggered.connect(self.load_pacenotes_session)
 
-        open_tracknotes = file_menu.addAction("Open Track Notes")
-        open_tracknotes.triggered.connect(self.load_tracknotes_file)
+            load_tracknotes = file_menu.addAction("Load Track Notes From Session")
+            load_tracknotes.triggered.connect(self.load_tracknotes_session)
+
+            file_menu.addSeparator()
+
+            create_pacenotes = file_menu.addAction("New Pace Notes")
+            create_pacenotes.triggered.connect(self.create_pacenotes)
+
+            create_tracknotes = file_menu.addAction("New Track Notes")
+            create_tracknotes.triggered.connect(self.create_tracknotes)
+
+            file_menu.addSeparator()
+
+            open_pacenotes = file_menu.addAction("Open Pace Notes")
+            open_pacenotes.triggered.connect(self.load_pacenotes_file)
+
+            open_tracknotes = file_menu.addAction("Open Track Notes")
+            open_tracknotes.triggered.connect(self.load_tracknotes_file)
 
         button_file = CompactButton("File", has_menu=True)
         button_file.setMenu(file_menu)
@@ -202,11 +233,20 @@ class TrackNotesEditor(BaseEditor):
         self.button_showmap.setChecked(True)
         self.button_showmap.clicked.connect(self.toggle_trackmap_panel)
 
-        button_add = CompactButton("Add")
-        button_add.clicked.connect(self.add_notes)
+        # Add menu
+        add_menu = QMenu(self)
 
-        button_insert = CompactButton("Insert")
-        button_insert.clicked.connect(self.insert_notes)
+        add_empty = add_menu.addAction("Empty")
+        add_empty.triggered.connect(self.add_notes)
+
+        add_frommap = add_menu.addAction("From Map")
+        add_frommap.triggered.connect(self.add_notes_from_map)
+
+        add_fromtele = add_menu.addAction("From Telemetry")
+        add_fromtele.triggered.connect(self.add_notes_from_tele)
+
+        button_add = CompactButton("Add", has_menu=True)
+        button_add.setMenu(add_menu)
 
         button_sort = CompactButton("Sort")
         button_sort.clicked.connect(self.sort_notes)
@@ -239,7 +279,6 @@ class TrackNotesEditor(BaseEditor):
         layout_button = QHBoxLayout()
         layout_button.addWidget(button_setpos)
         layout_button.addWidget(button_add)
-        layout_button.addWidget(button_insert)
         layout_button.addWidget(button_sort)
         layout_button.addWidget(button_delete)
         layout_button.addWidget(button_replace)
@@ -254,7 +293,7 @@ class TrackNotesEditor(BaseEditor):
         layout_editor.setContentsMargins(0, 0, 0, 0)
 
         editor_panel = QFrame(self)
-        editor_panel.setMinimumSize(UIScaler.size(40), UIScaler.size(38))
+        editor_panel.setMinimumSize(UIScaler.size(34), UIScaler.size(38))
         editor_panel.setLayout(layout_editor)
         return editor_panel
 
@@ -273,17 +312,24 @@ class TrackNotesEditor(BaseEditor):
         """Load track notes file"""
         self.create_new_file(NOTESTYPE_TRACK)
 
+    def create_checkpoints(self):
+        """Create checkpoints file"""
+        self.create_new_file(NOTESTYPE_CHECKPOINT)
+
     def create_new_file(self, notes_type: str):
         """Create new file"""
         if not self.confirm_discard():
             return
 
+        track_name = self.get_track_name()
         self.set_notes_type(notes_type)
-        self.filename_entry.setText(self.get_track_name())
+        self.filename_entry.setText(track_name)
         self.notes_metadata.update(create_notes_metadata())
         self.refresh_table([])
-        self.add_notes()
+        if self.table_notes.rowCount() == 0:
+            self.add_notes()
         self.set_unmodified()
+        self.mark_positions_on_map()
 
     def load_pacenotes_file(self):
         """Load pace notes file"""
@@ -292,6 +338,22 @@ class TrackNotesEditor(BaseEditor):
     def load_tracknotes_file(self):
         """Load track notes file"""
         self.load_from_file(NOTESTYPE_TRACK)
+
+    def load_checkpoints_file(self):
+        """Load checkpoints file"""
+        self.load_from_file(NOTESTYPE_CHECKPOINT)
+
+    def load_pacenotes_session(self):
+        """Load pace notes file from session"""
+        self.load_from_session(NOTESTYPE_PACE)
+
+    def load_tracknotes_session(self):
+        """Load track notes file from session"""
+        self.load_from_session(NOTESTYPE_TRACK)
+
+    def load_checkpoints_session(self):
+        """Load checkpoints file from session"""
+        self.load_from_session(NOTESTYPE_CHECKPOINT)
 
     def load_from_file(self, notes_type: str):
         """Load notes from file"""
@@ -308,16 +370,29 @@ class TrackNotesEditor(BaseEditor):
 
         filepath = os.path.dirname(filename_full) + "/"
         filename = os.path.basename(filename_full)
+        self.load_notes_data(notes_type, filepath, filename, file_filter)
+
+    def load_from_session(self, notes_type: str):
+        """Load notes from session"""
+        track_name = api.read.session.track_name()
+        filepath = set_file_path(notes_type)
+        extension = set_notes_extension(notes_type)
+        filename = f"{track_name}{extension}"
+        self.load_notes_data(notes_type, filepath, filename)
+
+    def load_notes_data(self, notes_type: str, filepath: str, filename: str, file_filter: str = ""):
+        """Load notes data"""
         notes_header = set_notes_header(notes_type)
         notes_parsed = load_notes_file(
             filepath=filepath,
             filename=filename,
             table_header=notes_header,
             parser=set_notes_parser(file_filter),
+            notes_type=notes_type,
         )
 
         if notes_parsed is None:
-            msg_text = "Cannot open selected file.<br><br>Invalid notes file."
+            msg_text = "Cannot open selected file.<br><br>File not found or invalid."
             QMessageBox.warning(self, "Error", msg_text)
             return
 
@@ -331,13 +406,19 @@ class TrackNotesEditor(BaseEditor):
 
     def refresh_table(self, notes_sorted: list[dict]):
         """Refresh notes table"""
+        column_count = len(self.notes_header)
         self.table_notes.setRowCount(0)
-        self.table_notes.setColumnCount(len(self.notes_header))
-        self.table_notes.setHorizontalHeaderLabels(self.notes_header)
-        self.table_notes.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
-        self.table_notes.setColumnWidth(0, UIScaler.size(6))
-        self.table_notes.horizontalHeader().setSectionResizeMode(3, QHeaderView.Fixed)
-        self.table_notes.setColumnWidth(3, UIScaler.size(3))
+        self.table_notes.setColumnCount(column_count)
+        self.table_notes.setHorizontalHeaderLabels([h.capitalize() for h in self.notes_header])
+        if column_count > 1:
+            if COLUMN_DISTANCE in self.notes_header:
+                column_index = self.notes_header.index(COLUMN_DISTANCE)
+                self.table_notes.horizontalHeader().setSectionResizeMode(column_index, QHeaderView.Fixed)
+                self.table_notes.setColumnWidth(column_index, UIScaler.size(6))
+        if COLUMN_TAGS in self.notes_header:
+            column_index = self.notes_header.index(COLUMN_TAGS)
+            self.table_notes.horizontalHeader().setSectionResizeMode(column_index, QHeaderView.Fixed)
+            self.table_notes.setColumnWidth(column_index, UIScaler.size(3))
 
         self._verify_enabled = False
         for row_index, note_line in enumerate(notes_sorted):
@@ -428,11 +509,26 @@ class TrackNotesEditor(BaseEditor):
         self.highlight_position_on_map()
         self.table_notes.setCurrentCell(-1, -1)  # deselect to avoid mis-clicking
 
-    def add_notes(self):
+    def add_notes(self, checked=None, note_data: dict = DATA.EMPTY_DICT):
         """Add new notes entry"""
         row_index = self.table_notes.rowCount()
-        self.add_table_row(row_index)
+        if checked is None:
+            self.add_table_row(row_index, note_data)
+        else:
+            self.add_table_row(row_index)
         self.table_notes.setCurrentCell(row_index, 0)
+
+    def add_notes_from_map(self):
+        """Add new notes entry at selected map position"""
+        data = {COLUMN_DISTANCE: round(float(self.trackmap.map_seek_dist), self.decimals)}
+        self.add_notes(note_data=data)
+        self.mark_positions_on_map()
+
+    def add_notes_from_tele(self):
+        """Add new notes entry at current vehicle position"""
+        data = {COLUMN_DISTANCE: round(api.read.lap.distance(), self.decimals)}
+        self.add_notes(note_data=data)
+        self.mark_positions_on_map()
 
     def insert_notes(self, row_offset: int = 0):
         """Insert new notes entry"""
@@ -521,6 +617,11 @@ class TrackNotesEditor(BaseEditor):
         )
         self.filename_entry.setText(filename)
         self.set_unmodified()
+        from .. import mctrl
+        if self.notes_type == NOTESTYPE_CHECKPOINT:
+            mctrl.reload("module_sectors")
+        else:
+            mctrl.reload("module_notes")
         msg_text = f"Notes saved at:<br><b>{filename_full}</b>"
         QMessageBox.information(self, "Saved", msg_text)
 
@@ -545,13 +646,14 @@ class TrackNotesEditor(BaseEditor):
 
     def set_context_menu(self):
         """Set context menu"""
-        menu = QMenu(self)
+        menu = QMenu()  # temp menu, no parent
         menu.addAction("Highlight on Map")
         menu.addSeparator()
-        tag_menu = menu.addMenu("Add Tag")
-        tag_menu.addAction("Pit")
-        menu.addAction("Clear Tag")
-        menu.addSeparator()
+        if COLUMN_TAGS in self.notes_header:
+            tag_menu = menu.addMenu("Add Tag")
+            tag_menu.addAction("Pit")
+            menu.addAction("Clear Tag")
+            menu.addSeparator()
         menu.addAction("Set from Map")
         menu.addAction("Set from Telemetry")
         menu.addSeparator()
@@ -570,7 +672,8 @@ class TrackNotesEditor(BaseEditor):
             self.table_notes.verticalHeader().width(),
             self.table_notes.horizontalHeader().height(),
         )
-        selected_action = self.table_context_menu.exec_(
+        menu = self.set_context_menu()
+        selected_action = menu.exec_(
             self.table_notes.mapToGlobal(position))
         if not selected_action:
             return

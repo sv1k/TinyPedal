@@ -79,6 +79,7 @@ SHORTCUTS_GENERAL = generate_shortcut_setting(
         "rear_radar_debug",
         "rear_radar_record",
         "rear_radar_mark",
+        "cycle_checkpoint_reference_lap",
         "restart_application",
         "quit_application",
     ),
